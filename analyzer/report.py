@@ -146,6 +146,7 @@ def payload(conn, code, base_year=None, last_run=None):
         "growth": G("J탭 성장 분류(전체)", lambda: growth_table(conn, P)),
         "calibration": calibration_info(P, F),
         "ctrend": TM.run("K탭 컨센서스 추이", lambda: consensus_trend(conn, code, P)),
+        "crev": G("K탭 전체 회사·업종 컨센서스 방향", lambda: _safe(lambda: __import__("analyzer.crev", fromlist=["compute"]).compute(conn, P))),
         "good6": TM.run("M탭 좋은 기업", lambda: _safe(lambda: __import__("analyzer.goodco", fromlist=["good6"]).good6(conn, code, P))),
         "shape": TM.run("N탭 숫자 모양", lambda: _safe(lambda: __import__("analyzer.goodco", fromlist=["shape"]).shape(conn, code, P))),
         "fairper": TM.run("Q탭", lambda: _safe(lambda: __import__("analyzer.fairper", fromlist=["payload"]).payload(conn, code, P, fp_rows))),

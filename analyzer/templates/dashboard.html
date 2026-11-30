@@ -362,7 +362,21 @@ code{background:var(--surface-2);padding:1px 5px;border-radius:4px;font-size:12.
 </section>
 
 <section id="K">
-  <div class="card">
+  <div class="subtabs" id="k-view" role="tablist" style="margin-bottom:8px"><button data-v="one" class="on">이 회사</button><button data-v="all">전체 회사·업종</button></div>
+  <div id="k-all" style="display:none">
+    <div class="card">
+      <h2 style="margin:0 0 4px">컨센서스 방향 — 전체 회사·업종</h2>
+      <p class="muted" id="ka-note" style="margin:4px 0"></p>
+      <div class="row" style="gap:8px;margin:6px 0"><label>보기 <select id="ka-filter"><option value="enough">회사 3곳 이상 업종</option><option value="all">모든 업종</option><option value="sig">우호·비우호 표시만</option></select></label></div>
+      <div class="tablewrap"><table id="ka-ind"></table></div>
+      <p class="muted" style="margin:6px 0 0;font-size:12px">확산 지수 = (상향 − 하향) ÷ 회사 수. +1이면 모두 상향, −1이면 모두 하향. 추이 칸 = 최근 6개월 확산 지수(왼쪽이 오래된 달). 업종 이름을 누르면 회사 목록이 아래에 나오고, 회사 이름을 누르면 그 회사의 K탭으로 갑니다. 리서치 참고자료이며 매수 신호가 아님.</p>
+    </div>
+    <div class="card" id="ka-detail-card" style="display:none"><h3 id="ka-detail-title" style="margin:0 0 6px"></h3><div class="tablewrap"><table id="ka-detail"></table></div></div>
+    <div class="card"><h3 style="margin:0 0 6px">회사별 방향 <span class="muted" style="font-size:13px;font-weight:400" id="ka-ccount"></span></h3>
+      <div class="row" style="gap:8px;margin-bottom:6px"><label>방향 <select id="ka-dir"><option value="">전체</option><option>상향</option><option>하향</option><option>유지</option></select></label></div>
+      <div class="tablewrap" style="max-height:520px;overflow:auto"><table id="ka-comp"></table></div></div>
+  </div>
+  <div class="card" id="k-one-first">
     <div class="row" style="justify-content:space-between;align-items:center">
       <h2 style="margin:0">컨센서스 추이 · 상향/하향 확인</h2>
       <div id="k-badge"></div>
@@ -1921,6 +1935,45 @@ function renderO(){
 $('#o-reset').onclick = () => { v5fillInputs(); renderO(); };
 v5fillInputs();
 
+// ---- K탭 전체 회사·업종 보기 (analyzer/crev.py, 2026-11-30) ----
+const CR = D.crev || {available:false};
+let KVIEW = uiGet('kview', 'one');
+function kSetView(v){ KVIEW = v; uiSet('kview', v);
+  document.querySelectorAll('#k-view button').forEach(b=>b.classList.toggle('on', b.dataset.v===v));
+  $('#k-all').style.display = v==='all' ? '' : 'none';
+  document.querySelectorAll('#K > .card:not(#ka-detail-card)').forEach(el=>{ if (!el.closest('#k-all')) el.style.display = v==='all' ? 'none' : ''; });
+  if (v==='all') renderKAll(); }
+document.querySelectorAll('#k-view button').forEach(b=>b.onclick=()=>kSetView(b.dataset.v));
+const kaPct = (p, tag) => tag ? tag : (p==null ? '–' : (p>=0?'+':'') + p.toFixed(1) + '%');
+const kaDirB = d => d==='상향' ? '<span class="badge" style="background:var(--good-bg);color:var(--good)">▲ 상향</span>' : d==='하향' ? '<span class="badge" style="background:var(--bad-bg);color:var(--bad)">▼ 하향</span>' : d==='유지' ? '<span class="muted">유지</span>' : '–';
+const kaB = b => b==null ? '–' : `<span style="color:${b>=0.5?'var(--good)':b<=-0.5?'var(--bad)':'var(--text-secondary)'};font-weight:600">${b>=0?'+':''}${b.toFixed(2)}</span>`;
+const kaSig = s => !s ? '' : s.startsWith('우호') ? `<span class="badge b-OK">${s}</span>` : `<span class="badge" style="background:var(--bad-bg);color:var(--bad)">${s}</span>`;
+function kaCompRows(list){ return '<tr><th class="l">회사</th><th class="l">업종</th><th>방향</th><th>영업이익 3개월</th><th>EPS 3개월</th><th>증권사 수</th><th>기준일</th></tr>' +
+  (list.length ? list.map(c=>`<tr><td class="l"><a href="${companyUrl(c.code)}">${esc(c.name)}</a> <span class="muted">${esc(c.code)}</span></td><td class="l">${esc(c.industry)} <span class="muted" style="font-size:11px">${esc(c.ind_basis)}</span></td>` +
+    `<td>${kaDirB(c.dir)}</td><td>${kaPct(c.op_pct, c.op_tag)}</td><td class="muted">${kaPct(c.eps_pct, c.eps_tag)}</td><td>${c.single ? '<span class="badge b-WARN">원천 1</span>' : (c.n_est ?? '<span class="muted">미상</span>')}</td><td class="muted">${esc(c.as_of||'')}</td></tr>`).join('')
+    : '<tr><td colspan="7" class="l">해당 회사가 없습니다.</td></tr>'); }
+function renderKAll(){
+  if (!CR.available){ $('#ka-note').textContent = '계산하지 못했습니다: ' + (CR.why || CR.error || '자료 없음'); return; }
+  $('#ka-note').textContent = CR.note + ` · 기준 달 ${CR.last_month}`;
+  const f = $('#ka-filter').value;
+  const inds = CR.industries.filter(i => f==='all' ? true : f==='sig' ? !!i.signal : i.enough);
+  $('#ka-ind').innerHTML = `<tr><th class="l">업종</th><th>회사 수</th><th>상향</th><th>하향</th><th>유지</th><th>확산 지수</th><th>수정률 가운데값</th><th>한 달 전 대비</th><th class="l">추이(${CR.months[0]}~${CR.last_month})</th><th class="l">표시</th></tr>` +
+    (inds.length ? inds.map(i=>`<tr><td class="l"><a href="#" data-ind="${esc(i.industry)}">${esc(i.industry)}</a> <span class="muted" style="font-size:11px">${esc(i.basis)}</span></td>` +
+      `<td>${i.n}${i.single?` <span class="muted" style="font-size:11px" title="추정 증권사 1곳이라 집계에서 뺀 회사">+${i.single}</span>`:''}</td><td style="color:var(--good)">${i.up}</td><td style="color:var(--bad)">${i.down}</td><td class="muted">${i.flat}</td>` +
+      `<td>${kaB(i.breadth)}${i.enough?'':' <span class="muted" style="font-size:11px">(3곳 미만)</span>'}</td><td>${i.median==null?'–':(i.median>=0?'+':'')+i.median.toFixed(1)+'%'}</td>` +
+      `<td>${i.change==null?'–':`<span style="color:${i.change>0?'var(--good)':i.change<0?'var(--bad)':'var(--text-secondary)'}">${i.change>0?'▲':i.change<0?'▼':''} ${i.change>=0?'+':''}${i.change.toFixed(2)}</span>`}</td>` +
+      `<td class="l" style="white-space:nowrap;font-size:12px">${i.trend.map(t=>t==null?'·':(t>=0?'+':'')+t.toFixed(1)).join(' → ')}</td><td class="l">${kaSig(i.signal)}</td></tr>`).join('')
+    : '<tr><td colspan="10" class="l">해당하는 업종이 없습니다. 보기를 "모든 업종"으로 바꿔 보세요.</td></tr>');
+  document.querySelectorAll('[data-ind]').forEach(a=>a.onclick = e => { e.preventDefault(); const ind = CR.industries.find(x=>x.industry===a.dataset.ind);
+    const list = CR.companies.filter(c=>ind.codes.includes(c.code)).sort((x,y)=>(y.op_pct??-999)-(x.op_pct??-999));
+    $('#ka-detail-card').style.display = ''; $('#ka-detail-title').textContent = `${ind.industry} — ${list.length}곳`; $('#ka-detail').innerHTML = kaCompRows(list); });
+  const dir = $('#ka-dir').value;
+  const comps = CR.companies.filter(c=>!dir || c.dir===dir).sort((x,y)=>(y.op_pct??(y.dir==='상향'?999:-999))-(x.op_pct??(x.dir==='상향'?999:-999)));
+  $('#ka-ccount').textContent = `상향 ${CR.companies.filter(c=>c.dir==='상향').length} · 하향 ${CR.companies.filter(c=>c.dir==='하향').length} · 유지 ${CR.companies.filter(c=>c.dir==='유지').length} (전체 ${CR.companies.length}곳)`;
+  $('#ka-comp').innerHTML = kaCompRows(comps);
+}
+['#ka-filter','#ka-dir'].forEach(id=>$(id).addEventListener('change', renderKAll));
+kSetView(KVIEW);
 // ---- P. 우상향 저평가 (analyzer/upvalue.py classify()와 같은 식) ----
 const PV = D.upvalue || {error:'자료 없음'};
 function pRising(vals, kind, th, m){

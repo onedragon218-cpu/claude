@@ -995,6 +995,34 @@ class T(unittest.TestCase):
         self.assertIsNone(db.current_fact(conn, code, 2024, "roe")["value"])
         conn.close()
 
+    def test_crev_industry_breadth(self):
+        """2026-11-30 K탭 전체 회사·업종: 내년 영업이익 3개월 수정률로 상향·하향, WICS 업종 확산 지수, 우호 전환 표시"""
+        import shutil
+        from analyzer import crev, profile
+        tmp = tempfile.mkdtemp(); path = os.path.join(tmp, "t.db")
+        shutil.copy(os.path.join(config.DATA_DIR, "analyzer.db"), path)
+        conn = db.connect(path); P = config.periods(2026); ty = 2027
+        profile.ensure(conn)
+        # 반도체 4곳: 8월 → 11월에 3곳 상향(+10%), 1곳 하향 / 8월 이전(5→8월)은 모두 유지
+        series = {"TCR001": (100, 100, 110), "TCR002": (200, 200, 220), "TCR003": (50, 50, 60), "TCR004": (80, 80, 70)}
+        for code, (v5, v8, v11) in series.items():
+            db.ensure_company(conn, code, code)
+            conn.execute("INSERT OR REPLACE INTO company_profile(stock_code, wics) VALUES (?, '반도체와반도체장비')", (code,))
+            db.add_consensus_history(conn, code, [(ty, "op_income", "2026-05-29", v5, "억원"), (ty, "op_income", "2026-07-31", v5, "억원"), (ty, "op_income", "2026-08-28", v8, "억원"),
+                                                  (ty, "op_income", "2026-10-30", v8, "억원"), (ty, "op_income", "2026-11-27", v11, "억원")])
+        db.add_consensus(conn, "TCR004", ty, "op_income", 70, "WiseReport", "2026-11-27", unit="억원", n_estimates=1)   # 원천 1 → 업종 집계에서 뺌
+        conn.commit()
+        r = crev.compute(conn, P)
+        self.assertTrue(r["available"]); self.assertEqual(r["target_year"], ty)
+        c = {x["code"]: x for x in r["companies"]}
+        self.assertEqual(c["TCR001"]["dir"], "상향"); self.assertEqual(c["TCR004"]["dir"], "하향"); self.assertTrue(c["TCR004"]["single"])
+        ind = next(i for i in r["industries"] if i["industry"] == "반도체와반도체장비")
+        self.assertEqual((ind["n"], ind["up"], ind["down"], ind["single"]), (3, 3, 0, 1))
+        self.assertEqual(ind["breadth"], 1.0); self.assertEqual(ind["basis"], "WICS")
+        self.assertEqual(ind["signal"], "우호 전환")                       # 한 달 전(10월: 5→8월 대비 유지 → 0)보다 좋아짐
+        self.assertEqual(crev.classify(None, "흑자전환"), "상향"); self.assertEqual(crev.classify(-2.0, None), "유지")
+        conn.close()
+
     def test_recalc_once_after_install(self):
         """2026-11-28: 새 해석·계산 규칙은 설치 뒤 '새 버전 준비'에서 회사마다 한 번 적용(예전엔 그 회사가 다시 수집될 때까지 옛 값이 남았음)"""
         import shutil
