@@ -980,6 +980,21 @@ class T(unittest.TestCase):
         self.assertEqual((f("acc_assets"), f("acc_liab"), f("acc_eq"), f("acc_ni_owner")), (300 * E, 100 * E, 200 * E, 9 * E))
         conn.close()
 
+    def test_derived_cleared_when_input_gone(self):
+        """2026-11-30 전수 점검 B1: 입력(지배순이익)이 비워지면 예전 ROE도 지움 — 계산값은 지금 입력을 따라야 함"""
+        import shutil
+        tmp = tempfile.mkdtemp(); path = os.path.join(tmp, "t.db")
+        shutil.copy(os.path.join(config.DATA_DIR, "analyzer.db"), path)
+        conn, code = _make_fake077(path); P = config.periods(2026)
+        pipeline.compute(conn, code, P)
+        self.assertIsNotNone(db.current_fact(conn, code, 2024, "roe")["value"])
+        for k in ("acc_ni_owner", "acc_ni"):
+            db.put_fact(conn, code, 2024, k, None, unit="원", basis="CFS", source="DART", source_ref="R2024", clear=True)
+        conn.commit()
+        pipeline.compute(conn, code, P)
+        self.assertIsNone(db.current_fact(conn, code, 2024, "roe")["value"])
+        conn.close()
+
     def test_recalc_once_after_install(self):
         """2026-11-28: 새 해석·계산 규칙은 설치 뒤 '새 버전 준비'에서 회사마다 한 번 적용(예전엔 그 회사가 다시 수집될 때까지 옛 값이 남았음)"""
         import shutil

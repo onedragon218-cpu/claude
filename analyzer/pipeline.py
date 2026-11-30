@@ -80,7 +80,7 @@ def select_facts(conn, code, y, period, via=None, stats=None):
     # (매출·당기순이익·자산이 실린 가장 최근 보고서) 모든 계정을 그 보고서에서 먼저 찾음. 그 보고서에 없는 계정만 계정별로 고름
     # 기준 보고서 = 핵심 계정(매출·당기순이익·자산·부채·자본)이 **가장 많이** 실린 보고서 중 가장 최근 것(2026-11-29: 최근 보고서에 일부만 있으면
     # 나머지가 다른 보고서에서 와서 자산 ≠ 부채 + 자본이 됐음 — SFA 2017)
-    CORE = ("acc_revenue", "acc_ni", "acc_assets", "acc_liab", "acc_eq")
+    CORE = ("acc_revenue", "acc_ni", "acc_assets", "acc_liab", "acc_eq", "acc_ni_owner", "acc_eq_owner")   # 지배 줄도 셈(2026-11-30: 전전기 열처럼 귀속 줄이 빈 보고서를 고르지 않게)
     cnt = {}
     for k in CORE:
         for o in db.observations(conn, code, y, k, period):
@@ -947,7 +947,7 @@ def fetch_capital(conn, code, P, stats=None, corp=None):
 
 
 RECALC_KEY = "recalc"        # 새 계산 규칙을 설치한 뒤 회사마다 한 번(키 = 해석 규칙 버전 + 계산 판)
-RECALC_VER = 5               # 3: 나중에 고쳐 실은 숫자·10년 주가 기록·거래소 수정 계수, 4: 한 해는 한 보고서·중단영업 귀속 줄, 5: 기준 보고서 고르기·귀속 줄 허용 오차(2026-11-29)
+RECALC_VER = 6               # 3: 고쳐 실은 숫자·10년 주가·수정 계수, 4: 한 해는 한 보고서·중단영업 귀속 줄, 5: 기준 보고서·허용 오차, 6: 지배 줄 포함 기준 보고서·계산값 비우기(2026-11-30)
 
 
 def recalc_todo(conn):
@@ -1005,9 +1005,12 @@ def compute(conn, code, P, stats=None):
         return med_all, f"역산 주식수 중앙값 {med_all:,.0f}주" if med_all else None
     med = med_all
 
-    def put(y, metric, value, inputs, period="FY", data_type="ACTUAL", extra_note=None, clear=False):
+    def put(y, metric, value, inputs, period="FY", data_type="ACTUAL", extra_note=None, clear=False, conflict=False):
+        # 계산값은 지금 입력을 그대로 따라야 함: 입력이 없어지면 예전 계산값을 지움(2026-11-30 전수 점검 B1 — 예전엔 '없음'으로 덮어쓰지 않아
+        # 지배순이익이 비워진 해에도 옛 ROE가 남았음)
+        clear = True
         sts = [(_st(fmp, y2, k) if per == "FY" else _stp(y2, k, per)) for (y2, k, per) in inputs]
-        if value is None and clear:
+        if value is None and conflict:
             status, note = "CONFLICT", None
         elif value is None:
             status, note = "MISSING", "입력값 없음: " + ", ".join(f"{y2}:{k}" for (y2, k, per), s in zip(inputs, sts) if s is None)
@@ -1053,7 +1056,7 @@ def compute(conn, code, P, stats=None):
         sh = shares_for_bps(fm, y)
         eps0 = _v(fm, y, "acc_eps_basic")
         if y in conflict:                  # 지배순이익과 EPS 부호가 다름 → 어느 쪽이 맞는지 모르므로 EPS·ROE를 비우고 판정에서 뺌
-            put(y, "eps", None, [(y, "acc_eps_basic", "FY")], extra_note=conflict[y], clear=True)
+            put(y, "eps", None, [(y, "acc_eps_basic", "FY")], extra_note=conflict[y], conflict=True)
         elif eps0 is not None and f < 0.999 and eps_needs_adjust(_v(fm, y, "acc_ni_owner"), eps0, sh, f):
             put(y, "eps", eps0 * f, [(y, "acc_eps_basic", "FY")], extra_note=f"주식 수 보정: {f_note}")
         else:
@@ -1071,7 +1074,7 @@ def compute(conn, code, P, stats=None):
         prev = _v(fm, y - 1, "acc_eq_owner")
         nio = _v(fm, y, "acc_ni_owner")
         if y in conflict:
-            put(y, "roe", None, [(y, "acc_ni_owner", "FY"), (y, "acc_eq_owner", "FY")], extra_note=conflict[y], clear=True)
+            put(y, "roe", None, [(y, "acc_ni_owner", "FY"), (y, "acc_eq_owner", "FY")], extra_note=conflict[y], conflict=True)
         elif prev is not None and eqo is not None and nio is not None:
             put(y, "roe", nio / ((prev + eqo) / 2) * 100,
                 [(y, "acc_ni_owner", "FY"), (y, "acc_eq_owner", "FY"), (y - 1, "acc_eq_owner", "FY")])

@@ -271,7 +271,8 @@ def raw_lines(code, rcept, pat, limit=10):
         nm = it.get("account_nm") or ""
         if rx.search(nm.replace(" ", "")):
             try:
-                out.append(f"{it.get('sj_div')} {nm} [{(it.get('account_id') or '')[:60]}] 당기 {eok(it.get('thstrm_amount'))} 전기 {eok(it.get('frmtrm_amount'))}")
+                out.append(f"{it.get('sj_div')} {nm} [{(it.get('account_id') or '')[:60]}] 당기 {eok(it.get('thstrm_amount'))} 전기 {eok(it.get('frmtrm_amount'))}"
+                           + (f" 전전기 {eok(it.get('bfefrmtrm_amount'))}" if it.get('bfefrmtrm_amount') not in (None, "", "-") else ""))
             except ValueError:
                 continue
         if len(out) >= limit:
