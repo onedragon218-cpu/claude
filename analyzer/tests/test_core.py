@@ -1064,6 +1064,17 @@ class T(unittest.TestCase):
         self.assertEqual(ph([100, 100, 100, 100, 110, 121])["phase"], "상향 중")
         self.assertIsNone(crev.phase({}, M))
 
+    def test_crev_phase_summary(self):
+        """2026-12-01 '가': 단계 → 나빠지는 쪽·좋아지는 쪽 요약(60%) + 바닥·꺾임 신호(2곳)"""
+        from analyzer import crev
+        s1 = crev.summarize({"상향 시작": 3, "상향 중": 13, "상향 멈춤": 1, "횡보": 2, "하향 시작": 6, "하향 중": 6, "하향 멈춤": 2})
+        self.assertEqual((s1["bad"], s1["flat"], s1["good"]), (13, 2, 18)); self.assertTrue(s1["label"].startswith("엇갈림(좋아지는"))
+        self.assertIn("바닥 신호", s1["signals"])
+        self.assertEqual(crev.summarize({"상향 시작": 1, "상향 중": 2, "상향 멈춤": 1})["label"], "좋아지는 쪽 우세")
+        self.assertEqual(crev.summarize({"횡보": 1, "하향 시작": 2, "하향 중": 1, "하향 멈춤": 1})["label"], "나빠지는 쪽 우세")
+        self.assertEqual(crev.summarize({"횡보": 1})["label"], "변화 적음(횡보 우세)")
+        self.assertIsNone(crev.summarize({}))
+
     def test_recalc_once_after_install(self):
         """2026-11-28: 새 해석·계산 규칙은 설치 뒤 '새 버전 준비'에서 회사마다 한 번 적용(예전엔 그 회사가 다시 수집될 때까지 옛 값이 남았음)"""
         import shutil

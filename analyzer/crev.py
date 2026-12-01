@@ -56,6 +56,31 @@ def classify(pct, tag):
 
 STEP = 1.0                    # 한 달 수정률 ±1% 안이면 '그대로'(K탭 '유지'와 같은 기준)
 PHASES = ["상향 시작", "상향 중", "상향 멈춤", "횡보", "하향 시작", "하향 중", "하향 멈춤"]
+# 화면 막대 순서(2026-12-01 사용자 결정 '가'): 왼쪽 나빠지는 쪽 → 오른쪽 좋아지는 쪽. 상향 멈춤 = 꺾임 신호, 하향 멈춤 = 바닥 신호
+BAR = ["하향 중", "하향 시작", "상향 멈춤", "횡보", "하향 멈춤", "상향 시작", "상향 중"]
+BAD, GOOD = ("하향 중", "하향 시작", "상향 멈춤"), ("하향 멈춤", "상향 시작", "상향 중")
+LEAN = 0.6                    # 한쪽이 60% 이상이면 '우세'
+SIGNAL_N = 2                  # 하향 멈춤·상향 멈춤이 2곳 이상이면 바닥·꺾임 신호
+
+
+def summarize(ph):
+    """업종의 단계별 회사 수 → 한 단어 요약 + 신호"""
+    n = sum(ph.values())
+    if not n:
+        return None
+    bad, good = sum(ph.get(k, 0) for k in BAD), sum(ph.get(k, 0) for k in GOOD)
+    flat = ph.get("횡보", 0)
+    label = ("좋아지는 쪽 우세" if good / n >= LEAN else "나빠지는 쪽 우세" if bad / n >= LEAN else
+             "변화 적음(횡보 우세)" if flat / n >= LEAN else "엇갈림")
+    if label == "엇갈림" and good != bad:
+        label += f"({'좋아지는' if good > bad else '나빠지는'} 쪽 약간 우세)"
+    sig = []
+    if ph.get("하향 멈춤", 0) >= SIGNAL_N:
+        sig.append("바닥 신호")
+    if ph.get("상향 멈춤", 0) >= SIGNAL_N:
+        sig.append("꺾임 신호")
+    return {"label": label, "signals": sig, "bad": bad, "good": good, "flat": ph.get("횡보", 0), "n": n,
+            "score": round((good - bad) / n, 2)}
 
 
 def _step(pct, tag):
@@ -196,7 +221,7 @@ def compute(conn, P):
             if r.get("phase"):
                 ph[r["phase"]["phase"]] = ph.get(r["phase"]["phase"], 0) + 1
         industries.append({"industry": ind, "basis": rs[0]["ind_basis"], "n": n, "n_all": len(rs), "single": len(rs) - len(use),
-                           "phases": {k: ph[k] for k in PHASES if k in ph},
+                           "phases": {k: ph[k] for k in PHASES if k in ph}, "phase_sum": summarize(ph),
                            "up": ds.count("상향"), "down": ds.count("하향"), "flat": ds.count("유지"),
                            "breadth": None if breadth is None else round(breadth, 2),
                            "median": round(statistics.median(pcts), 1) if pcts else None, "change": change, "trend": trend,
@@ -207,7 +232,7 @@ def compute(conn, P):
     import datetime as _dt
     partial = last_month == _dt.date.today().strftime("%Y-%m")
     return {"available": True, "target_year": target, "months": months, "last_month": last_month, "partial": partial,
-            "phases": PHASES, "step": STEP,
+            "phases": PHASES, "bar": BAR, "step": STEP, "lean": LEAN, "signal_n": SIGNAL_N,
             "params": {"up": UP, "down": DOWN, "min_n": MIN_N, "shift": SHIFT},
             "companies": companies, "industries": industries,
             "note": (f"{target}E 영업이익 컨센서스 3개월 수정률(월말 기준, 원래 값) · 상향 +{UP:g}% 이상 · 하향 {DOWN:g}% 이하 · "
