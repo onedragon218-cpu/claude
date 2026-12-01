@@ -86,6 +86,26 @@ def shares(get, y, per="FY"):
     return None, "주식수 없음", True
 
 
+def da_amount(get, y, wr_ebitda=None, op=None):
+    """감가상각비 + 무형자산상각비(원). (값, 설명) — 2026-12-01 대한유화: 합계 줄(감가상각비및무형자산상각비)만 싣는 회사는
+    예전엔 '감가상각비 없음'으로 EBITDA를 못 냈음. 순서: 합계 줄 → 감가상각비 + 무형자산상각비 → WiseReport EBITDA − 영업이익"""
+    tot = get(y, "acc_da_total")
+    if tot is not None:
+        return tot, "감가상각비및무형자산상각비(합계 줄)"
+    dep = get(y, "acc_dep")
+    if dep is not None:                    # 화면 H(report.da_of)·O탭과 같은 합: 감가상각 + 무형자산상각 + 사용권자산상각
+        return dep + (get(y, "acc_amort") or 0) + (get(y, "acc_rou_dep") or 0), "감가상각비 + 무형자산상각비"
+    if wr_ebitda is not None and op is not None:
+        return wr_ebitda - op, "WiseReport EBITDA − 영업이익(DART 원본에 상각비 줄이 없음)"
+    return None, "감가상각비 없음"
+
+
+def wr_ebitda(conn, code, y):
+    r = conn.execute("SELECT value FROM observations WHERE stock_code=? AND fiscal_year=? AND metric='ebitda_wr' AND source='WiseReport' "
+                     "ORDER BY id DESC LIMIT 1", (code, y)).fetchone()
+    return r["value"] if r else None
+
+
 KD_HIDDEN = 0.5      # 이자 지급 ÷ 평균 차입금이 이보다 크면 본문 차입금이 실제보다 훨씬 작게 잡힌 것(2026-11-28, 예스티 237~554%)
 
 

@@ -396,16 +396,19 @@ def interest_cover(D, y):
 
 
 def nd_ebitda_text(D, y):
+    from . import standards
     nd, when = D.net_debt()
-    op, dep, am = D.eok(y, "acc_op"), D.eok(y, "acc_dep"), D.eok(y, "acc_amort")
+    op = D.eok(y, "acc_op")
+    da, da_note = standards.da_amount(lambda yy, k: D.v(yy, k), y, standards.wr_ebitda(D.conn, D.code, y), D.v(y, "acc_op"))
     if nd is None:
         return f"순차입금 ÷ EBITDA –({when})"
-    if op is None or dep is None:
-        return f"순차입금 {nd:,.0f}억({when}) · EBITDA –(감가상각비 없음)"
-    ebitda = op + dep + (am or 0)
+    if op is None or da is None:
+        return f"순차입금 {nd:,.0f}억({when}) · EBITDA –({da_note})"
+    ebitda = op + da / 1e8
     if ebitda <= 0:
         return f"순차입금 {nd:,.0f}억({when}) · EBITDA {ebitda:,.0f}억(0 이하라 배수 의미 없음)"
-    return f"순차입금 ÷ EBITDA {nd / ebitda:.1f}배(순차입금 {nd:,.0f}억 {when} · EBITDA {ebitda:,.0f}억 {y})"
+    return f"순차입금 ÷ EBITDA {nd / ebitda:.1f}배(순차입금 {nd:,.0f}억 {when} · EBITDA {ebitda:,.0f}억 {y}" + \
+        ("" if da_note.startswith("감가상각비 +") else f", 상각비: {da_note}") + ")"
 
 
 # ---- 화면 N ----

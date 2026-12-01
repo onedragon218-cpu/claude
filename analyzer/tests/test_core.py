@@ -1023,6 +1023,29 @@ class T(unittest.TestCase):
         self.assertEqual(crev.classify(None, "흑자전환"), "상향"); self.assertEqual(crev.classify(-2.0, None), "유지")
         conn.close()
 
+    def test_da_total_and_stale_consensus_flag(self):
+        """2026-12-01 대한유화: 상각비 합계 줄만 있어도 EBITDA 계산 · 올해 컨센서스 < 이미 발표된 누적 실적이면 '갱신 늦음 의심'"""
+        import shutil
+        from analyzer import standards, research, goodco
+        E = 1e8
+        g = {(2025, "acc_da_total"): 500 * E}
+        self.assertEqual(standards.da_amount(lambda y, k: g.get((y, k)), 2025)[0], 500 * E)
+        self.assertEqual(standards.da_amount(lambda y, k: None, 2025, wr_ebitda=700 * E, op=200 * E)[0], 500 * E)   # WiseReport EBITDA − 영업이익
+        tmp = tempfile.mkdtemp(); path = os.path.join(tmp, "t.db")
+        shutil.copy(os.path.join(config.DATA_DIR, "analyzer.db"), path)
+        conn, code = _make_fake077(path); P = config.periods(2026)
+        db.put_fact(conn, code, 2025, "acc_da_total", 150 * E, unit="원", basis="CFS", source="DART", source_ref="R2025")
+        db.put_fact(conn, code, 2025, "acc_dep", None, unit="원", basis="CFS", source="DART", source_ref="R2025", clear=True)
+        db.put_fact(conn, code, 2026, "acc_op", 400 * E, period="Q3", unit="원", basis="CFS", source="DART", source_ref="Q3b")   # 누적 400억 > 컨센 339억
+        conn.commit()
+        pipeline.compute(conn, code, P)
+        t = goodco.nd_ebitda_text(goodco.Data(conn, code, P), 2025)
+        self.assertIn("EBITDA 187억", t); self.assertIn("합계 줄", t)                          # 37 + 150
+        fl = research.consensus_flags(conn, code, P)
+        self.assertTrue(any(x.startswith("컨센서스 갱신 늦음 의심") and "339" in x and "400" in x for x in fl))
+        self.assertIn("갱신되지 않았을 가능성", research.build(conn, code, P, "P", "t"))
+        conn.close()
+
     def test_recalc_once_after_install(self):
         """2026-11-28: 새 해석·계산 규칙은 설치 뒤 '새 버전 준비'에서 회사마다 한 번 적용(예전엔 그 회사가 다시 수집될 때까지 옛 값이 남았음)"""
         import shutil

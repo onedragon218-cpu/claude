@@ -124,7 +124,10 @@ def _financials(conn, code, cy):
     L, notes = [head, "|" + "---|" * 14], []
     for y in ys:
         g = lambda k: _v(conn, code, y, k)
-        dep = (g("acc_dep") or 0) + (g("acc_amort") or 0) if g("acc_dep") is not None else None
+        from . import standards
+        dep, dep_note = standards.da_amount(lambda yy, k: _v(conn, code, yy, k), y, standards.wr_ebitda(conn, code, y), g("acc_op"))
+        if dep is not None and dep_note.startswith("WiseReport"):
+            notes.append(f"- § {y}년 감가상각: {dep_note}")
         nio_r, eps_r, bps_r, roe_r = _fr(conn, code, y, "acc_ni_owner"), _fr(conn, code, y, "eps"), _fr(conn, code, y, "bps"), _fr(conn, code, y, "roe")
         nio = "–" if nio_r is None or nio_r["value"] is None else _n(_eok(nio_r["value"])) + ("‡" if nio_r["source"] == "derived" else "")
         conflict = any(r is not None and r["value"] is None and (r["status_note"] or "").startswith("자료 충돌") for r in (eps_r, roe_r))
@@ -133,7 +136,7 @@ def _financials(conn, code, cy):
         roe = "**자료 충돌**" if conflict else _n(g("roe"), 1, "%")
         bps = _n(g("bps")) + ("†" if adj(bps_r) else "")
         L.append(f"| {y} | {_n(_eok(g('acc_revenue')))} | {_n(_eok(g('acc_op')))} | {nio} | {_n(_eok(g('acc_ni')))} | "
-                 f"{_n(_eok(g('acc_ocf')))} | {_n(_eok(g('acc_capex_ppe')))} | {_n(_eok(dep))} | {_n(g('op_margin'), 1, '%')} | {roe} | "
+                 f"{_n(_eok(g('acc_ocf')))} | {_n(_eok(g('acc_capex_ppe')))} | {_n(_eok(dep))}{'§' if dep is not None and dep_note.startswith('WiseReport') else ''} | {_n(g('op_margin'), 1, '%')} | {roe} | "
                  f"{_n(g('roa'), 1, '%')} | {_n(g('debt_ratio'), 0, '%')} | {eps} | {bps} |")
         if conflict:
             r = eps_r if eps_r is not None and (eps_r["status_note"] or "").startswith("자료 충돌") else roe_r
@@ -248,6 +251,17 @@ def consensus_flags(conn, code, P, nd=None):
         if ni is not None and op is not None and ni > op and nd is not None and nd > 0:
             out.append(f"영업 밖 이익 전제: {y}E 컨센 순이익 {_n(ni)}억 > 영업이익 {_n(op)}억인데 순차입금 {_n(nd)}억(빚이 있음) — "
                        "자산 매각·평가이익 같은 일회성을 전제했을 수 있음")
+    # ③ 갱신 늦음 의심(2026-12-01 대한유화): 올해 컨센서스가 이미 발표된 누적 실적(분기 누적)보다 작음
+    m = by.get(cy) or {}
+    for per, nm in (("Q3", "3분기"), ("H1", "반기"), ("Q1", "1분기")):
+        cum = {k: _v(conn, code, cy, a, per) for k, a in (("revenue", "acc_revenue"), ("op_income", "acc_op"), ("net_income", "acc_ni_owner"))}
+        if all(v is None for v in cum.values()):
+            continue
+        for k, lab in (("op_income", "영업이익"), ("revenue", "매출"), ("net_income", "순이익")):
+            c, a = (m.get(k) or {}).get("value"), cum[k]
+            if c is not None and a is not None and a > 0 and c < a / 1e8:
+                out.append(f"컨센서스 갱신 늦음 의심: {cy}E {lab} 컨센 {_n(c)}억 < 이미 발표된 {nm} 누적 {_n(a / 1e8)}억 — 실적 발표 뒤 추정이 안 바뀐 증권사가 섞였을 수 있음")
+        break
     try:
         from .report import consensus_trend
         tr = {(it["year"], it["metric"]): it for it in consensus_trend(conn, code, P).get("summary", [])}
@@ -323,8 +337,11 @@ def _remaining(conn, code, P):
         rem_op, rem_rev = cop - op, crev - rv
         cm = op / rv * 100 if rv else None
         need = rem_op / rem_rev * 100 if rem_rev > 0 else None
-        return (f"- 남은 {nq}개 분기에 필요한 이익: 올해 컨센 영업이익 {_n(cop)}억 − {nm} 누적 {_n(op)}억 = **{_n(rem_op)}억**, "
-                f"필요한 이익률 {_n(need, 1, '%')} (남은 매출 {_n(rem_rev)}억 기준) vs {nm} 누적 이익률 {_n(cm, 1, '%')}")
+        t = (f"- 남은 {nq}개 분기에 필요한 이익: 올해 컨센 영업이익 {_n(cop)}억 − {nm} 누적 {_n(op)}억 = **{_n(rem_op)}억**, "
+             f"필요한 이익률 {_n(need, 1, '%')} (남은 매출 {_n(rem_rev)}억 기준) vs {nm} 누적 이익률 {_n(cm, 1, '%')}")
+        if rem_op < 0 and op > 0:
+            t += " — ⚠ 올해 컨센서스가 이미 달성한 누적 실적보다 낮음: 실적 발표 뒤 추정이 갱신되지 않았을 가능성(올해 컨센서스로 낸 판정·적정가는 낮게 잡혀 있을 수 있음)"
+        return t
     return None
 
 
