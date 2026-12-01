@@ -716,6 +716,9 @@ class T(unittest.TestCase):
             self.assertIn(research.BREAK[tab][0][:20], t)
             self.assertIn("테스트 이유 한 줄", t)
             self.assertIn(f"{tab}-{code}-", t)                       # 요청 번호
+            self.assertIn("## 9. 이어서 조사할 질문", t); self.assertIn("최대 5개", t); self.assertIn("-2차", t)   # 2026-12-01
+        last = research.follow_up_section("P-000000-2026-12-01", "x", "000000", None, round_no=5)
+        self.assertIn("최종 정리", " ".join(last)); self.assertNotIn("후속 프롬프트 최대", " ".join(last))
         self.assertEqual(research.industry("201")[0], "석유정제·화학")
         self.assertEqual(research.industry("171")[0], "펄프·종이")
         self.assertEqual(research.industry(None)[1], research.GENERIC_INDUSTRY)
