@@ -373,7 +373,9 @@ code{background:var(--surface-2);padding:1px 5px;border-radius:4px;font-size:12.
     </div>
     <div class="card" id="ka-detail-card" style="display:none"><h3 id="ka-detail-title" style="margin:0 0 6px"></h3><div class="tablewrap"><table id="ka-detail"></table></div></div>
     <div class="card"><h3 style="margin:0 0 6px">회사별 방향 <span class="muted" style="font-size:13px;font-weight:400" id="ka-ccount"></span></h3>
-      <div class="row" style="gap:8px;margin-bottom:6px"><label>방향 <select id="ka-dir"><option value="">전체</option><option>상향</option><option>하향</option><option>유지</option></select></label></div>
+      <div class="row" style="gap:8px;margin-bottom:6px"><label>방향(3개월) <select id="ka-dir"><option value="">전체</option><option>상향</option><option>하향</option><option>유지</option></select></label>
+        <label>단계(한 달 단위) <select id="ka-phase"><option value="">전체</option><option>상향 시작</option><option>상향 중</option><option>상향 멈춤</option><option>횡보</option><option>하향 시작</option><option>하향 중</option><option>하향 멈춤</option></select></label></div>
+      <p class="muted" style="margin:0 0 6px;font-size:12px">단계 = 내년 영업이익 컨센서스를 한 달씩 비교(±1% 안이면 그대로). 시작 = 이번 달 처음 오름·내림 · 중 = 두 달 이상 이어짐 · 멈춤 = 오르거나 내리다 이번 달 그대로 · 횡보 = 두 달 이상 그대로. 옆 글자 = 그 흐름이 이어진 달 수와 누계, '(하향 뒤 바로)' = 멈춤 없이 바로 뒤집힘.</p>
       <div class="tablewrap" style="max-height:520px;overflow:auto"><table id="ka-comp"></table></div></div>
   </div>
   <div class="card" id="k-one-first">
@@ -1635,7 +1637,8 @@ function renderK(){
   $('#k-note').innerHTML = `증권사 추정치 평균(<b>원래 값, 보정계수 미적용</b>)이 달마다 어떻게 바뀌었는지 보여 줍니다. 수정률 = (지금 값 ÷ N개월 전 달 말 값 − 1) × 100. |수정률| < ${KT.flat}%는 '유지', 3개월 수정률로 판단합니다. 기준값이 0 이하이면 %를 계산하지 않고 흑자전환·적자축소·적자확대로 표시합니다. 자료: ${esc(KT.source)}, ${esc(KT.first)} ~ ${esc(KT.last)}. WiseReport는 최근 12개월만 보여 주므로 그보다 오래된 값은 이 프로그램이 매주 받아 DB에 쌓은 것입니다.`;
   const S = KT.summary||[];
   const op = S.filter(x=>x.metric==='op_income' && x.dir); const ups = op.filter(x=>x.dir==='상향').length, dns = op.filter(x=>x.dir==='하향').length;
-  $('#k-badge').innerHTML = op.length ? `영업이익 3개월: ${ups?`<span style="color:var(--good)">상향 ${ups}개 연도</span>`:''} ${dns?`<span style="color:var(--bad)">하향 ${dns}개 연도</span>`:''} ${!ups&&!dns?'변화 작음':''}` : '';
+  $('#k-badge').innerHTML = (op.length ? `영업이익 3개월: ${ups?`<span style="color:var(--good)">상향 ${ups}개 연도</span>`:''} ${dns?`<span style="color:var(--bad)">하향 ${dns}개 연도</span>`:''} ${!ups&&!dns?'변화 작음':''}` : '') +
+    (typeof kPhaseBadge === 'function' ? kPhaseBadge() : '');
   const name = Object.fromEntries(K_MET.map(m=>[m[0], m]));
   $('#k-table').innerHTML = '<tr><th class="l">대상 연도</th><th class="l">지표</th><th>지금 값</th><th>1개월</th><th>3개월</th><th>6개월</th><th>12개월</th><th title="최근 6번의 월간 변화 중 1% 이상 오른 횟수 / 내린 횟수">최근 6개월 상향·하향 횟수</th><th class="l">3개월 판단</th></tr>' +
     S.map(x=>{ const m = name[x.metric]; return `<tr><td class="l">${x.year}E</td><td class="l">${m[1]}</td><td title="기준일 ${esc(x.as_of)}">${fmt(x.value, m[2])} <span class="muted">${m[2]}</span></td>` +
@@ -1947,32 +1950,42 @@ document.querySelectorAll('#k-view button').forEach(b=>b.onclick=()=>kSetView(b.
 const kaPct = (p, tag) => tag ? tag : (p==null ? '–' : (p>=0?'+':'') + p.toFixed(1) + '%');
 const kaDirB = d => d==='상향' ? '<span class="badge" style="background:var(--good-bg);color:var(--good)">▲ 상향</span>' : d==='하향' ? '<span class="badge" style="background:var(--bad-bg);color:var(--bad)">▼ 하향</span>' : d==='유지' ? '<span class="muted">유지</span>' : '–';
 const kaB = b => b==null ? '–' : `<span style="color:${b>=0.5?'var(--good)':b<=-0.5?'var(--bad)':'var(--text-secondary)'};font-weight:600">${b>=0?'+':''}${b.toFixed(2)}</span>`;
+const kaPhCol = p => !p ? 'var(--text-muted)' : p.startsWith('상향') ? (p.endsWith('멈춤') ? 'var(--warn)' : 'var(--good)') : p.startsWith('하향') ? (p.endsWith('멈춤') ? 'var(--warn)' : 'var(--bad)') : 'var(--text-secondary)';
+const kaPh = (ph, partial) => { if (!ph) return '<span class="muted">–</span>'; const p = ph.phase;
+  const cum = ph.cum==null ? '' : ` · 누계 ${ph.cum>=0?'+':''}${ph.cum.toFixed(0)}%`;
+  const sub = p.endsWith('멈춤') ? `직전 ${p.slice(0,2)} ${ph.months}개월${cum}` : p==='횡보' ? `${ph.months}개월째` : `${ph.months}개월째${cum}`;
+  const after = ph.after ? ` <span style="font-size:11px">(${ph.after.phase} 뒤 바로)</span>` : '';
+  return `<span style="color:${kaPhCol(p)};font-weight:600;white-space:nowrap">${p}</span>${after}<br><span class="muted" style="font-size:11px;white-space:nowrap">${sub}${partial?' · 이번 달 진행 중':''}</span>`; };
 const kaSig = s => !s ? '' : s.startsWith('우호') ? `<span class="badge b-OK">${s}</span>` : `<span class="badge" style="background:var(--bad-bg);color:var(--bad)">${s}</span>`;
-function kaCompRows(list){ return '<tr><th class="l">회사</th><th class="l">업종</th><th>방향</th><th>영업이익 3개월</th><th>EPS 3개월</th><th>증권사 수</th><th>기준일</th></tr>' +
+function kaCompRows(list){ return '<tr><th class="l">회사</th><th class="l">업종</th><th class="l">단계(한 달 단위)</th><th>방향(3개월)</th><th>영업이익 3개월</th><th>EPS 3개월</th><th>증권사 수</th><th>기준일</th></tr>' +
   (list.length ? list.map(c=>`<tr><td class="l"><a href="${companyUrl(c.code)}">${esc(c.name)}</a> <span class="muted">${esc(c.code)}</span></td><td class="l">${esc(c.industry)} <span class="muted" style="font-size:11px">${esc(c.ind_basis)}</span></td>` +
-    `<td>${kaDirB(c.dir)}</td><td>${kaPct(c.op_pct, c.op_tag)}</td><td class="muted">${kaPct(c.eps_pct, c.eps_tag)}</td><td>${c.single ? '<span class="badge b-WARN">원천 1</span>' : (c.n_est ?? '<span class="muted">미상</span>')}</td><td class="muted">${esc(c.as_of||'')}</td></tr>`).join('')
-    : '<tr><td colspan="7" class="l">해당 회사가 없습니다.</td></tr>'); }
+    `<td class="l">${kaPh(c.phase, CR.partial)}</td><td>${kaDirB(c.dir)}</td><td>${kaPct(c.op_pct, c.op_tag)}</td><td class="muted">${kaPct(c.eps_pct, c.eps_tag)}</td><td>${c.single ? '<span class="badge b-WARN">원천 1</span>' : (c.n_est ?? '<span class="muted">미상</span>')}</td><td class="muted">${esc(c.as_of||'')}</td></tr>`).join('')
+    : '<tr><td colspan="8" class="l">해당 회사가 없습니다.</td></tr>'); }
 function renderKAll(){
   if (!CR.available){ $('#ka-note').textContent = '계산하지 못했습니다: ' + (CR.why || CR.error || '자료 없음'); return; }
   $('#ka-note').textContent = CR.note + ` · 기준 달 ${CR.last_month}`;
   const f = $('#ka-filter').value;
   const inds = CR.industries.filter(i => f==='all' ? true : f==='sig' ? !!i.signal : i.enough);
-  $('#ka-ind').innerHTML = `<tr><th class="l">업종</th><th>회사 수</th><th>상향</th><th>하향</th><th>유지</th><th>확산 지수</th><th>수정률 가운데값</th><th>한 달 전 대비</th><th class="l">추이(${CR.months[0]}~${CR.last_month})</th><th class="l">표시</th></tr>` +
+  $('#ka-ind').innerHTML = `<tr><th class="l">업종</th><th>회사 수</th><th>상향</th><th>하향</th><th>유지</th><th>확산 지수</th><th>수정률 가운데값</th><th>한 달 전 대비</th><th class="l">추이(${CR.months[0]}~${CR.last_month})</th><th class="l">단계별 회사 수</th><th class="l">표시</th></tr>` +
     (inds.length ? inds.map(i=>`<tr><td class="l"><a href="#" data-ind="${esc(i.industry)}">${esc(i.industry)}</a> <span class="muted" style="font-size:11px">${esc(i.basis)}</span></td>` +
       `<td>${i.n}${i.single?` <span class="muted" style="font-size:11px" title="추정 증권사 1곳이라 집계에서 뺀 회사">+${i.single}</span>`:''}</td><td style="color:var(--good)">${i.up}</td><td style="color:var(--bad)">${i.down}</td><td class="muted">${i.flat}</td>` +
       `<td>${kaB(i.breadth)}${i.enough?'':' <span class="muted" style="font-size:11px">(3곳 미만)</span>'}</td><td>${i.median==null?'–':(i.median>=0?'+':'')+i.median.toFixed(1)+'%'}</td>` +
       `<td>${i.change==null?'–':`<span style="color:${i.change>0?'var(--good)':i.change<0?'var(--bad)':'var(--text-secondary)'}">${i.change>0?'▲':i.change<0?'▼':''} ${i.change>=0?'+':''}${i.change.toFixed(2)}</span>`}</td>` +
-      `<td class="l" style="white-space:nowrap;font-size:12px">${i.trend.map(t=>t==null?'·':(t>=0?'+':'')+t.toFixed(1)).join(' → ')}</td><td class="l">${kaSig(i.signal)}</td></tr>`).join('')
-    : '<tr><td colspan="10" class="l">해당하는 업종이 없습니다. 보기를 "모든 업종"으로 바꿔 보세요.</td></tr>');
+      `<td class="l" style="white-space:nowrap;font-size:12px">${i.trend.map(t=>t==null?'·':(t>=0?'+':'')+t.toFixed(1)).join(' → ')}</td>` +
+      `<td class="l" style="font-size:12px">${Object.entries(i.phases||{}).map(([k,n])=>`<span style="color:${kaPhCol(k)};white-space:nowrap">${k} ${n}</span>`).join(' · ') || '–'}</td><td class="l">${kaSig(i.signal)}</td></tr>`).join('')
+    : '<tr><td colspan="11" class="l">해당하는 업종이 없습니다. 보기를 "모든 업종"으로 바꿔 보세요.</td></tr>');
   document.querySelectorAll('[data-ind]').forEach(a=>a.onclick = e => { e.preventDefault(); const ind = CR.industries.find(x=>x.industry===a.dataset.ind);
     const list = CR.companies.filter(c=>ind.codes.includes(c.code)).sort((x,y)=>(y.op_pct??-999)-(x.op_pct??-999));
     $('#ka-detail-card').style.display = ''; $('#ka-detail-title').textContent = `${ind.industry} — ${list.length}곳`; $('#ka-detail').innerHTML = kaCompRows(list); });
-  const dir = $('#ka-dir').value;
-  const comps = CR.companies.filter(c=>!dir || c.dir===dir).sort((x,y)=>(y.op_pct??(y.dir==='상향'?999:-999))-(x.op_pct??(x.dir==='상향'?999:-999)));
+  const dir = $('#ka-dir').value, phf = $('#ka-phase').value;
+  const comps = CR.companies.filter(c=>(!dir || c.dir===dir) && (!phf || (c.phase && c.phase.phase===phf))).sort((x,y)=>(y.op_pct??(y.dir==='상향'?999:-999))-(x.op_pct??(x.dir==='상향'?999:-999)));
   $('#ka-ccount').textContent = `상향 ${CR.companies.filter(c=>c.dir==='상향').length} · 하향 ${CR.companies.filter(c=>c.dir==='하향').length} · 유지 ${CR.companies.filter(c=>c.dir==='유지').length} (전체 ${CR.companies.length}곳)`;
   $('#ka-comp').innerHTML = kaCompRows(comps);
 }
-['#ka-filter','#ka-dir'].forEach(id=>$(id).addEventListener('change', renderKAll));
+['#ka-filter','#ka-dir','#ka-phase'].forEach(id=>$(id).addEventListener('change', renderKAll));
+// [이 회사] 보기 맨 위에도 이 회사의 단계(renderK가 배지를 그린 뒤 붙임)
+function kPhaseBadge(){ const me = CR.available && D.company ? CR.companies.find(c=>c.code===D.company.code) : null;
+  return me && me.phase ? `<div style="margin-top:4px">${CR.target_year}E 영업이익 단계: ${kaPh(me.phase, CR.partial).replace('<br>', ' ')}</div>` : ''; }
 kSetView(KVIEW);
 // ---- P. 우상향 저평가 (analyzer/upvalue.py classify()와 같은 식) ----
 const PV = D.upvalue || {error:'자료 없음'};

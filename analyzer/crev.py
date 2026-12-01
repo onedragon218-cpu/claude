@@ -8,6 +8,9 @@
   n ≥ 3이고 확산 지수 ≥ +0.5이며 한 달 전보다 좋아지면 '우호 전환', ≤ −0.5이고 나빠지면 '비우호 전환'.
 - 과거 시점(1~6개월 전) 값은 컨센서스 월별 기록(월말 값)으로 그때를 다시 계산.
 - 값은 증권사 원래 값(보정계수 미적용). 비교 대상은 앱 DB의 회사(시장 전체 아님).
+- 단계(2026-12-01 사용자 결정): 내년 영업이익 컨센서스를 한 달 단위로 비교(±1% 안이면 그대로) — 상향 시작·상향 중·상향 멈춤·횡보·
+  하향 시작·하향 중·하향 멈춤. 그 흐름이 이어진 달 수와 누계 %를 함께, 멈춤 없이 바로 뒤집히면 '(하향 뒤 바로)' 표시.
+  이번 달 값은 달이 끝나기 전까지 바뀔 수 있음(진행 중 표시).
 리서치 참고자료이며 투자자문이 아님 · 매수 신호가 아님
 """
 import statistics
@@ -49,6 +52,65 @@ def classify(pct, tag):
     if pct is None:
         return None
     return "상향" if pct >= UP else "하향" if pct <= DOWN else "유지"
+
+
+STEP = 1.0                    # 한 달 수정률 ±1% 안이면 '그대로'(K탭 '유지'와 같은 기준)
+PHASES = ["상향 시작", "상향 중", "상향 멈춤", "횡보", "하향 시작", "하향 중", "하향 멈춤"]
+
+
+def _step(pct, tag):
+    if tag in TAG_UP:
+        return "up"
+    if tag in TAG_DOWN:
+        return "down"
+    if pct is None:
+        return None
+    return "up" if pct >= STEP else "down" if pct <= -STEP else "flat"
+
+
+def phase(series, months):
+    """한 달 단위 수정 방향으로 단계(2026-12-01 사용자 결정). series = {달: 값}, months = 오래된 달 → 지금.
+    반환: {"phase", "months"(그 흐름이 이어진 달 수), "cum"(그 흐름 동안 누계 %), "after"(바로 뒤집힌 경우 직전 흐름)} 또는 None"""
+    steps = []
+    for i in range(1, len(months)):
+        a, b = series.get(months[i - 1]), series.get(months[i])
+        if a is None or b is None:
+            steps.append((None, None))
+            continue
+        pct, tag = _rev(a[1], b[1])
+        steps.append((_step(pct, tag), (a[1], b[1])))
+    if not steps or steps[-1][0] is None:
+        return None
+    cur = steps[-1][0]
+    prev = steps[-2][0] if len(steps) >= 2 else None
+
+    def run(kind, end):
+        """end 위치까지 kind가 이어진 달 수와 그 동안의 누계(%)"""
+        n, j = 0, end
+        while j >= 0 and steps[j][0] == kind:
+            n += 1
+            j -= 1
+        if n == 0:
+            return 0, None
+        start, last = steps[j + 1][1][0], steps[end][1][1]
+        return n, ((last / start - 1) * 100 if start and start > 0 else None)
+    if cur in ("up", "down"):
+        name = "상향" if cur == "up" else "하향"
+        n, cum = run(cur, len(steps) - 1)
+        out = {"phase": f"{name} {'중' if prev == cur else '시작'}", "months": n, "cum": cum}
+        if prev and prev != cur and prev != "flat":
+            pn, pc = run(prev, len(steps) - 2)
+            out["after"] = {"phase": "하향" if prev == "down" else "상향", "months": pn, "cum": pc}
+        return out
+    if prev in ("up", "down"):
+        n, cum = run(prev, len(steps) - 2)
+        return {"phase": f"{'상향' if prev == 'up' else '하향'} 멈춤", "months": n, "cum": cum}
+    n = 0
+    j = len(steps) - 1
+    while j >= 0 and steps[j][0] == "flat":
+        n += 1
+        j -= 1
+    return {"phase": "횡보", "months": n, "cum": None}
 
 
 def industry_of(conn, code, induty):
@@ -102,6 +164,7 @@ def compute(conn, P):
         cur = row["by_month"][last_month]
         if cur["op"] is None and cur["eps_pct"] is None:
             continue
+        row["phase"] = phase(op, months)            # 한 달 단위 단계(내년 영업이익)
         row.update(cur)
         row["as_of"] = (op.get(last_month) or ep.get(last_month) or (None,))[0]
         companies.append(row)
@@ -128,7 +191,12 @@ def compute(conn, P):
                 signal = "우호 전환" if change is not None else "우호"
             elif breadth <= -SHIFT and (change is None or change < 0):
                 signal = "비우호 전환" if change is not None else "비우호"
+        ph = {}
+        for r in use:
+            if r.get("phase"):
+                ph[r["phase"]["phase"]] = ph.get(r["phase"]["phase"], 0) + 1
         industries.append({"industry": ind, "basis": rs[0]["ind_basis"], "n": n, "n_all": len(rs), "single": len(rs) - len(use),
+                           "phases": {k: ph[k] for k in PHASES if k in ph},
                            "up": ds.count("상향"), "down": ds.count("하향"), "flat": ds.count("유지"),
                            "breadth": None if breadth is None else round(breadth, 2),
                            "median": round(statistics.median(pcts), 1) if pcts else None, "change": change, "trend": trend,
@@ -136,7 +204,10 @@ def compute(conn, P):
     industries.sort(key=lambda x: (not x["enough"], -(x["breadth"] if x["breadth"] is not None else -9), -x["n"]))
     for r in companies:
         r.pop("by_month", None)
-    return {"available": True, "target_year": target, "months": months, "last_month": last_month,
+    import datetime as _dt
+    partial = last_month == _dt.date.today().strftime("%Y-%m")
+    return {"available": True, "target_year": target, "months": months, "last_month": last_month, "partial": partial,
+            "phases": PHASES, "step": STEP,
             "params": {"up": UP, "down": DOWN, "min_n": MIN_N, "shift": SHIFT},
             "companies": companies, "industries": industries,
             "note": (f"{target}E 영업이익 컨센서스 3개월 수정률(월말 기준, 원래 값) · 상향 +{UP:g}% 이상 · 하향 {DOWN:g}% 이하 · "

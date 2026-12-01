@@ -1046,6 +1046,24 @@ class T(unittest.TestCase):
         self.assertIn("갱신되지 않았을 가능성", research.build(conn, code, P, "P", "t"))
         conn.close()
 
+    def test_crev_phase_labels(self):
+        """2026-12-01 사용자 결정: 한 달 단위 7단계 + 이어진 달 수·누계 + 바로 뒤집힘"""
+        from analyzer import crev
+        M = ["2026-06", "2026-07", "2026-08", "2026-09", "2026-10", "2026-11"]
+        mk = lambda vals: {m: (m + "-28", v) for m, v in zip(M, vals)}
+        ph = lambda vals: crev.phase(mk(vals), M)
+        self.assertEqual(ph([100, 90, 80, 70, 70.2, 70.1])["phase"], "횡보")
+        r = ph([100, 100, 90, 80, 70, 70.3])
+        self.assertEqual((r["phase"], r["months"]), ("하향 멈춤", 3)); self.assertAlmostEqual(r["cum"], -30.0, delta=0.1)
+        r = ph([100, 100, 100, 90, 80, 70])
+        self.assertEqual((r["phase"], r["months"]), ("하향 중", 3))
+        self.assertEqual(ph([100, 100, 100, 100, 100, 95])["phase"], "하향 시작")
+        r = ph([100, 100, 90, 80, 70, 77])
+        self.assertEqual(r["phase"], "상향 시작"); self.assertEqual(r["after"]["phase"], "하향"); self.assertEqual(r["after"]["months"], 3)
+        self.assertEqual(ph([100, 100, 100, 110, 121, 121])["phase"], "상향 멈춤")
+        self.assertEqual(ph([100, 100, 100, 100, 110, 121])["phase"], "상향 중")
+        self.assertIsNone(crev.phase({}, M))
+
     def test_recalc_once_after_install(self):
         """2026-11-28: 새 해석·계산 규칙은 설치 뒤 '새 버전 준비'에서 회사마다 한 번 적용(예전엔 그 회사가 다시 수집될 때까지 옛 값이 남았음)"""
         import shutil
