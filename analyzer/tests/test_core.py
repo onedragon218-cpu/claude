@@ -1078,6 +1078,40 @@ class T(unittest.TestCase):
         self.assertEqual(crev.summarize({"횡보": 1})["label"], "변화 적음(횡보 우세)")
         self.assertIsNone(crev.summarize({}))
 
+    def test_screener_full3_new_and_gone(self):
+        """2026-12-02: 올해~내후년 3개 연도 추정 기준으로 '새로 생김'(직전 미달 → 충족, DB에 없음)·'사라짐'(DB에 있는데 빠짐) · 매달 자동 확인"""
+        import shutil
+        from unittest import mock
+        from analyzer import screener, server
+        cy = config.periods(None)["current"]
+        it = {"has": True, "years": [cy, cy + 1, cy + 2]}
+        screener._mark_full3(it, {"has": True, "years": [cy, cy + 1], "full3": False})
+        self.assertTrue(it["full3"]); self.assertEqual(it["became_full"], __import__("datetime").date.today().isoformat())
+        first = {"has": True, "years": [cy, cy + 1, cy + 2]}
+        screener._mark_full3(first, {})                                       # 처음 확인 = 기준선(새로 생김 아님)
+        self.assertTrue(first["full3"]); self.assertIsNone(first["became_full"])
+        tmp = tempfile.mkdtemp()
+        conn = db.connect(os.path.join(tmp, "x.db")) if False else db.connect()
+        dbcode = conn.execute("SELECT stock_code FROM companies LIMIT 1").fetchone()[0]
+        data = {"checked": {"T00001": dict(it, name="새회사"), "T00002": dict(first, name="기준선회사"),
+                            dbcode: {"has": True, "years": [cy], "full3": False, "name": "DB회사"}}}
+        with mock.patch.object(config, "DATA_DIR", tmp):
+            screener.save(data)
+            r = screener.results(conn)
+            self.assertEqual([x["code"] for x in r["new_full"]], ["T00001"])
+            self.assertEqual({x["code"] for x in r["full_not_db"]}, {"T00001", "T00002"})
+            self.assertEqual([x["code"] for x in r["gone"]], [dbcode])
+            self.assertTrue(screener.auto_due())                              # 전체 확인 기록 없음
+            data["full_finished_at"] = __import__("datetime").datetime.now().isoformat(" ", "seconds")
+            screener.save(data)
+            self.assertFalse(screener.auto_due())
+            with mock.patch.object(screener, "auto_due", lambda: True), mock.patch.object(screener, "start", lambda **k: True):
+                server.COLLECTOR["state"] = "수집 중"
+                self.assertFalse(server.auto_scan_round())                    # 자동 수집 중이면 기다림
+                server.COLLECTOR["state"] = "대기"
+                self.assertTrue(server.auto_scan_round())
+        conn.close()
+
     def test_recalc_once_after_install(self):
         """2026-11-28: 새 해석·계산 규칙은 설치 뒤 '새 버전 준비'에서 회사마다 한 번 적용(예전엔 그 회사가 다시 수집될 때까지 옛 값이 남았음)"""
         import shutil

@@ -907,7 +907,22 @@ def _collector_loop():
             collector_round()
         except Exception as e:     # noqa: BLE001
             COLLECTOR.update(state="오류", why=f"{type(e).__name__}: {e}"[:200])
+        try:
+            auto_scan_round()
+        except Exception:          # noqa: BLE001
+            pass
         _t.sleep(60)
+
+
+def auto_scan_round():
+    """매달 자동으로 전체 상장 종목의 컨센서스 다시 확인(2026-12-02). 자동 수집이 쉬고 있을 때만 시작(WiseReport에 부담을 겹치지 않게)"""
+    from . import screener
+    if COLLECTOR.get("state") == "수집 중" or not screener.auto_due():
+        return False
+    with screener.LOCK:
+        if screener.JOB["running"]:
+            return False
+    return screener.start(full=True, auto=True)
 
 
 def _prep_loop():

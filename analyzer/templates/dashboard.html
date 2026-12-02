@@ -186,6 +186,7 @@ code{background:var(--surface-2);padding:1px 5px;border-radius:4px;font-size:12.
     </div>
     <p class="muted" style="margin:6px 0 10px"><b>체크한 기업 갱신</b>: 왼쪽 체크 상자로 고른 기업만 갱신합니다(맨 위 체크 상자 = 지금 보이는 기업 모두). <b>체크한 기업 삭제</b>: 고른 기업과 그 수집 자료를 DB에서 지웁니다(PC에서만, 지우기 전 DB 자동 백업). <b>갱신 필요 표시</b>: 공시(1일)·뉴스(3일)·컨센서스(7일) 칸이 <span style="color:var(--bad)">빨간색</span>이면 기한이 지나 누르면 실제로 받을 것이 있다는 뜻입니다. 빨간 칸이 있는 기업만 체크 상자가 켜지고, 모두 기한 안이면 회색으로 잠깁니다(눌러도 받을 것이 없음). 보통은 백그라운드 수집이 채워 두므로 빨간 칸이 남아 있을 때만 누르시면 됩니다. <b>주가</b>는 기한 없이 언제든 [주가만 새로 받기(전체)] 또는 목록의 ↻(그 기업만)로 받습니다. <b>백그라운드 수집</b>: PC에 로그인할 때와 평일 07:13에 화면과 따로 자동으로 돌고, 꺼지면 멈췄다가 다음에 켜면 이어서 받습니다. 도는 동안에는 수동 갱신을 시작하지 않습니다(자료가 꼬이지 않게).</p>
     <div id="prepstatus"></div>
+    <div id="newcons"></div>
     <div id="bgstatus"></div>
     <div id="ustatus"></div>
     <div class="tablewrap"><table id="comps"></table></div>
@@ -316,6 +317,13 @@ code{background:var(--surface-2);padding:1px 5px;border-radius:4px;font-size:12.
     <p class="muted" style="margin:6px 0">한국거래소 전체 상장 종목에서 <b>우선주·스팩·리츠·인프라펀드</b>를 빼고, 남은 종목마다 WiseReport(네이버 기업정보)에 증권사 추정치(컨센서스)가 있는지 확인합니다. <b>재무 자료는 받지 않습니다</b>(있는지 여부와 요약 숫자만). 약 2,700종목이라 처음에는 20~30분 걸리고, 이후에는 7일이 지난 종목만 다시 확인합니다.</p>
     <div id="sstatus"></div>
     <div class="tiles" id="stiles" style="margin-top:10px"></div>
+  </div>
+  <div class="card" id="snew-card">
+    <h2 style="margin:0 0 4px">새로 생긴 컨센서스 종목 <span class="muted" style="font-size:14px;font-weight:400" id="snew-years"></span></h2>
+    <p class="muted" style="margin:4px 0" id="snew-note"></p>
+    <div class="row" style="gap:8px;margin:6px 0"><label>보기 <select id="snew-view"><option value="new">새로 생김(직전 확인엔 없었음)</option><option value="all">3개 연도 충족인데 DB에 없는 종목 전체</option><option value="gone">사라짐(DB에 있는데 3개 연도 추정 빠짐 · 참고만)</option></select></label>
+      <button class="primary" id="snew-add">체크한 종목 DB에 추가하고 바로 받기</button> <button id="snew-now">지금 전체 다시 확인</button> <span class="muted" id="snew-msg"></span></div>
+    <div class="tablewrap" style="max-height:420px;overflow:auto"><table id="snew-table"></table></div>
   </div>
   <div class="card">
     <div class="row" style="justify-content:space-between;align-items:flex-end">
@@ -1504,7 +1512,7 @@ $('#sadd').onclick = async () => {
 };
 async function pollScan(withResults){
   try { const j = await (await fetch('/api/scan' + (withResults?'?results=1':''))).json(); const b = j.job||{};
-    if (j.results) { SCREEN = j.results; renderScreen(); }
+    if (j.results) { SCREEN = j.results; renderScreen(); if (typeof renderSNew === 'function') renderSNew(); }
     $('#sstatus').innerHTML = b.running ? `<div class="warnbox" style="border-left-color:var(--accent)">${esc(b.phase||'')} … ${b.done} / ${b.total} · 컨센서스 있음 ${b.found} ${b.current?'· 지금: '+esc(b.current):''}</div>`
       : (b.error ? `<div class="warnbox" style="border-left-color:var(--bad);background:var(--bad-bg)">실패: ${esc(b.error)}</div>` : (b.finished_at ? `<div class="muted">마지막 작업 ${esc(b.finished_at)} 완료</div>` : ''));
     $('#sstart').disabled = !!b.running; $('#sstart').textContent = b.running ? '확인 중…' : '목록 만들기·갱신';
@@ -1561,6 +1569,41 @@ $('#audit-copy').onclick = async () => { if (!AUD){ alert('먼저 [전수 점검
   try { await navigator.clipboard.writeText(AUD.text); $('#audit-msg').textContent = '결과를 복사했습니다 — 붙여 보내 주세요.'; }
   catch(e){ rpOpen('전수 점검 결과(복사해 보내 주세요)', AUD.text); } };
 if (SERVED) auditPoll(); else renderAudit(null);
+
+// ---- I탭 새로 생긴 컨센서스 종목(analyzer/screener.py, 2026-12-02) ----
+const SNEW = new Set();
+function renderSNew(){ const S = SCREEN || {}; const ty = S.target_years || [];
+  $('#snew-years').textContent = ty.length ? `(올해~내후년 ${ty[0]}~${ty[2]}년 추정이 모두 있음 = 앱 DB 기준)` : '';
+  const au = S.auto || {};
+  $('#snew-note').innerHTML = `마지막 전체 확인 ${esc(au.full_finished_at || '없음')} · 화면 서버가 <b>${au.days || 30}일마다 자동</b>으로 전체 상장 종목을 다시 확인합니다(자동 수집이 쉴 때, 20~40분). ` +
+    `'새로 생김' = 직전 확인 때는 3개 연도 중 빠진 해가 있었는데 이번에 모두 생긴 종목(처음 확인한 종목은 기준선이라 제외). 증권사 2곳 이상이면 <b>권장</b>. 상장 유지 위험 '제외'는 체크할 수 없습니다.`;
+  const v = $('#snew-view').value;
+  const rows = v==='gone' ? (S.gone||[]) : v==='all' ? (S.full_not_db||[]) : (S.new_full||[]);
+  if (v==='gone'){ $('#snew-add').disabled = true;
+    $('#snew-table').innerHTML = '<tr><th class="l">종목</th><th class="l">지금 추정이 있는 해</th><th>확인일</th></tr>' + (rows.length ? rows.map(r=>`<tr><td class="l"><a href="${companyUrl(r.code)}">${esc(r.name||r.code)}</a> <span class="muted">${esc(r.code)}</span></td><td class="l">${(r.years||[]).join(', ')||'없음'}</td><td class="muted">${esc(r.checked_at||'')}</td></tr>`).join('') : '<tr><td colspan="3" class="l">없습니다.</td></tr>'); return; }
+  $('#snew-add').disabled = false;
+  $('#snew-table').innerHTML = '<tr><th></th><th class="l">종목</th><th>시장</th><th class="l">업종(WICS)</th><th>증권사 수</th><th class="l">추정 연도</th><th>생긴 날</th><th class="l">상장 유지 위험</th></tr>' +
+    (rows.length ? rows.map(r=>{ const block = r.risk_level==='제외';
+      return `<tr><td>${block ? '' : `<input type="checkbox" class="snew-chk" data-code="${esc(r.code)}" data-name="${esc(r.name||'')}" ${SNEW.has(r.code)?'checked':''}>`}</td>` +
+        `<td class="l">${esc(r.name||r.code)} <span class="muted">${esc(r.code)}</span>${r.strong?' <span class="badge b-OK">권장</span>':''}</td><td>${esc(r.market||'')}</td><td class="l">${esc(r.wics||'')}</td>` +
+        `<td>${r.n_estimates ?? '<span class="muted">미상</span>'}</td><td class="l">${(r.years||[]).join(', ')}</td><td class="muted">${esc(r.became_full || r.full_since || '')}</td>` +
+        `<td class="l">${block ? '<span class="badge" style="background:var(--bad-bg);color:var(--bad)">제외</span>' : esc(r.risk_level)}</td></tr>`; }).join('')
+      : `<tr><td colspan="8" class="l">${v==='new' ? '새로 생긴 종목이 없습니다. 보기를 "3개 연도 충족인데 DB에 없는 종목 전체"로 바꾸면 전체 후보를 볼 수 있습니다.' : '없습니다.'}</td></tr>`);
+  document.querySelectorAll('.snew-chk').forEach(c=>c.onchange = () => { c.checked ? SNEW.add(c.dataset.code) : SNEW.delete(c.dataset.code); });
+}
+$('#snew-view').addEventListener('change', renderSNew);
+$('#snew-add').onclick = () => { if (!SERVED){ alert('「재무분석 열기」로 연 화면에서 쓰세요.'); return; }
+  const all = [...(SCREEN.new_full||[]), ...(SCREEN.full_not_db||[])];
+  const items = [...SNEW].map(c=>{ const r = all.find(x=>x.code===c) || {}; return {code:c, name:r.name||''}; });
+  if (!items.length){ alert('추가할 종목을 체크하세요.'); return; }
+  if (!confirm(`${items.length}종목을 DB에 추가하고 지금 자료를 받을까요? (DART·컨센서스·주가, 종목당 1~2분)`)) return;
+  SNEW.clear(); uStartBatch(items, '새로 생긴 컨센서스 종목'); document.querySelector('button[data-s="A"]')?.click(); };
+$('#snew-now').onclick = async () => { if (!SERVED){ alert('「재무분석 열기」로 연 화면에서 쓰세요.'); return; }
+  if (!confirm('전체 상장 종목의 컨센서스를 지금 다시 확인할까요? (20~40분, 그동안 화면은 그대로 쓸 수 있음)')) return;
+  try { const j = await (await fetch('/api/scan?full=1', {method:'POST'})).json(); $('#snew-msg').textContent = j.started ? '확인을 시작했습니다 — 위 상태 칸에 진행이 보입니다.' : '이미 확인이 진행 중입니다.'; if (typeof pollScan==='function') pollScan(true); }
+  catch(e){ $('#snew-msg').textContent = '시작 실패: ' + e.message; } };
+renderSNew();
+(()=>{ const n = (SCREEN.new_full||[]).length; if (n) $('#newcons').innerHTML = `<div class="warnbox" style="border-left-color:var(--accent)"><b>새로 생긴 컨센서스 종목 ${n}곳</b> — 올해~내후년 추정이 모두 생긴 종목이 앱 DB 밖에 있습니다. <a href="#" onclick="document.querySelector('button[data-s=&quot;I&quot;]').click();return false">I탭에서 확인</a></div>`; })();
 
 // ---- J. 성장 조건 분류 ----
 const G = D.growth || {rows:[], years:[]};

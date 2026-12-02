@@ -14,6 +14,9 @@
 3-1) 컨센서스가 있는 종목은 DART로 상장 유지 위험을 점검한다(risk.py: 관리종목·투자주의환기·상장폐지·실질심사·
    거래정지·감사의견 비적정·회생·파산·자본잠식 50% 이상은 '제외', 관리종목 지정 우려·부분 자본잠식은 '주의').
 4) 결과는 data/consensus_scan.json 에 저장. 7일 안에 확인한 종목은 다시 묻지 않는다(중간에 끊겨도 이어서 진행).
+5) (2026-12-02) 앱 DB 기준인 '올해~내후년 3개 연도 추정이 모두 있음'(full3)을 종목마다 판정하고 직전 상태와 비교 →
+   '새로 생김'(직전엔 미달, 이번에 충족, DB에 없음)·'3개 연도 충족인데 DB에 없음'·'사라짐'(DB에 있는데 빠짐, 참고만).
+   화면 서버가 매달(30일) 자동으로 전체 다시 확인. 화면 I탭에서 언제든 바로 확인 가능.
 
 재무 자료를 DB에 넣지 않는다. DB에 넣는 것은 사용자가 고른 종목만(기본 목록 추가 또는 수집).
 """
@@ -152,6 +155,7 @@ def run(full=False):
                         item["risk"] = {"checked": False, "level": "미확인", "note": str(e)[:120]}
                 else:
                     item["risk"] = {"checked": False, "level": "미확인", "note": "DART 키 없음"}
+            _mark_full3(item, prev)
             data["checked"][code] = item
             with LOCK:
                 JOB["done"] += 1
@@ -162,6 +166,8 @@ def run(full=False):
         live = {c for c, _, _ in cands}
         data["checked"] = {c: v for c, v in data["checked"].items() if c in live}
         data["finished_at"] = dt.datetime.now().isoformat(" ", "seconds")
+        if full:
+            data["full_finished_at"] = data["finished_at"]      # 전체 다시 확인(매달 자동 포함)을 마친 때
         save(data)
     except Exception as e:   # 화면에 원인 표시
         with LOCK:
@@ -173,11 +179,42 @@ def run(full=False):
                        finished_at=dt.datetime.now().isoformat(" ", "seconds"))
 
 
-def start(full=False):
+def _mark_full3(item, prev):
+    """올해·내년·내후년 추정이 모두 있는가(앱 DB 목록 기준, 2026-12-02) + 직전 상태와 비교해 '새로 생김' 표시.
+    처음 확인한 종목(직전 기록 없음)은 기준선이라 '새로 생김'으로 보지 않음"""
+    cy = config.periods(None)["current"]
+    yrs = set(item.get("years") or [])
+    full = bool(item.get("has")) and all(y in yrs for y in (cy, cy + 1, cy + 2))
+    pf = prev.get("full3") if prev else None
+    today = dt.date.today().isoformat()
+    item["full3"], item["prev_full3"] = full, pf
+    item["ever_full"] = bool(full or (prev or {}).get("ever_full"))
+    if full:
+        item["full_since"] = (prev or {}).get("full_since") if pf else today
+        item["became_full"] = today if pf is False else (prev or {}).get("became_full")
+    else:
+        item["full_since"] = item["became_full"] = None
+
+
+AUTO_DAYS = 30                 # 매달 자동으로 전체 다시 확인(2026-12-02 사용자 결정)
+
+
+def auto_due():
+    """자동 전체 확인을 할 때인가: 한 번도 전체 확인을 안 했거나 마지막 전체 확인이 30일 넘음"""
+    last = load().get("full_finished_at")
+    if not last:
+        return True
+    try:
+        return (dt.datetime.now() - dt.datetime.fromisoformat(last)).days >= AUTO_DAYS
+    except ValueError:
+        return True
+
+
+def start(full=False, auto=False):
     with LOCK:
         if JOB["running"]:
             return False
-        JOB.update(running=True, phase="시작", total=0, done=0, found=0, current=None, error=None,
+        JOB.update(running=True, phase="시작", total=0, done=0, found=0, current=None, error=None, auto=auto,
                    started_at=dt.datetime.now().isoformat(" ", "seconds"), finished_at=None)
     threading.Thread(target=run, args=(full,), daemon=True).start()
     return True
@@ -203,7 +240,23 @@ def results(conn=None):
                          revenue=v.get("revenue"), op_income=v.get("op_income"), eps=v.get("eps"), roe=v.get("roe"),
                          checked_at=v.get("checked_at"), in_universe=code in in_univ, in_db=code in in_db))
     checked = data.get("checked", {})
-    return {"rows": rows, "summary": {
+    # 올해~내후년 3개 연도 기준 목록(2026-12-02): 새로 생김(DB에 없음) · 3개 연도 충족인데 DB에 없음 전체 · 사라짐(DB에 있는데 빠짐, 참고)
+    cy = config.periods(None)["current"]
+    names = {}
+    if conn is not None:
+        names = {r[0]: r[1] for r in conn.execute("SELECT stock_code, name FROM companies")}
+    pick = lambda c, v: dict(code=c, name=v.get("name"), market=v.get("market"), wics=v.get("wics"), n_estimates=v.get("n_estimates"),
+                             years=v.get("years"), became_full=v.get("became_full"), full_since=v.get("full_since"), checked_at=v.get("checked_at"),
+                             risk_level=(v.get("risk") or {}).get("level", "미확인"), op_income=v.get("op_income"),
+                             strong=(v.get("n_estimates") or 0) >= 2)
+    full_not_db = [pick(c, v) for c, v in checked.items() if v.get("full3") and c not in in_db]
+    new_full = [x for x in full_not_db if x["became_full"]]
+    gone = [dict(code=c, name=v.get("name") or names.get(c), years=v.get("years"), checked_at=v.get("checked_at"))
+            for c, v in checked.items() if c in in_db and "full3" in v and not v.get("full3")]
+    return {"rows": rows, "target_years": [cy, cy + 1, cy + 2], "new_full": sorted(new_full, key=lambda x: x["became_full"] or "", reverse=True),
+            "full_not_db": sorted(full_not_db, key=lambda x: -(x["n_estimates"] or 0)), "gone": gone,
+            "auto": {"days": AUTO_DAYS, "full_finished_at": data.get("full_finished_at"), "due": auto_due()},
+            "summary": {
         "total_listed": data.get("total_listed", 0), "source": data.get("source"),
         "excluded": {k: len(v) for k, v in data.get("excluded", {}).items()},
         "checked": len(checked), "with_consensus": len(rows),
