@@ -309,12 +309,12 @@ code{background:var(--surface-2);padding:1px 5px;border-radius:4px;font-size:12.
     <div class="row" style="justify-content:space-between;align-items:center">
       <h2 style="margin:0">컨센서스 종목 찾기</h2>
       <div class="row" style="align-items:center">
-        <label style="flex-direction:row;align-items:center;gap:6px" title="체크하지 않으면 7일 안에 확인한 종목은 건너뛰고 이어서 확인합니다"><input type="checkbox" id="sfull"> 처음부터 다시 확인</label>
-        <button class="primary" id="sstart">목록 만들기·갱신</button>
+        <label style="flex-direction:row;align-items:center;gap:6px" title="체크하지 않으면 7일 안에 확인한 종목은 건너뜀"><input type="checkbox" id="sfull"> 전체 다시(20~40분) — 체크 안 하면 7일 지난 종목만</label>
+        <button class="primary" id="sstart">컨센서스 확인</button>
       </div>
     </div>
     <p class="muted" style="margin:6px 0"><b>상장 유지 위험</b>: 컨센서스가 있는 종목마다 DART 거래소 공시(최근 12개월)와 최근 보고서 주요계정으로 관리종목·상장폐지/실질심사·거래정지·감사의견 비적정·회생/파산·투자주의환기종목·자본잠식 50% 이상(한국거래소 관리종목 기준)은 <b>제외</b>, 관리종목 지정 우려·부분 자본잠식은 <b>주의</b>로 표시합니다(해제·상장유지 공시가 뒤에 있으면 풀린 것으로 봄). DART 키가 없으면 '미확인'입니다.</p>
-    <p class="muted" style="margin:6px 0">한국거래소 전체 상장 종목에서 <b>우선주·스팩·리츠·인프라펀드</b>를 빼고, 남은 종목마다 WiseReport(네이버 기업정보)에 증권사 추정치(컨센서스)가 있는지 확인합니다. <b>재무 자료는 받지 않습니다</b>(있는지 여부와 요약 숫자만). 약 2,700종목이라 처음에는 20~30분 걸리고, 이후에는 7일이 지난 종목만 다시 확인합니다.</p>
+    <p class="muted" style="margin:6px 0">한국거래소 전체 상장 종목에서 <b>우선주·스팩·리츠·인프라펀드</b>를 빼고, 남은 종목마다 WiseReport(네이버 기업정보)에 증권사 추정치(컨센서스)가 있는지 확인합니다. <b>재무 자료는 받지 않습니다</b>(있는지 여부와 요약 숫자만). 약 2,700종목이라 전체는 20~40분. <b>매달 1일 자동으로 전체를 다시 확인</b>하고(아래 '새로 생긴 컨센서스 종목'에 다음 날짜), [컨센서스 확인]은 체크 안 하면 7일 지난 종목만 확인합니다.</p>
     <div id="sstatus"></div>
     <div class="tiles" id="stiles" style="margin-top:10px"></div>
   </div>
@@ -322,7 +322,7 @@ code{background:var(--surface-2);padding:1px 5px;border-radius:4px;font-size:12.
     <h2 style="margin:0 0 4px">새로 생긴 컨센서스 종목 <span class="muted" style="font-size:14px;font-weight:400" id="snew-years"></span></h2>
     <p class="muted" style="margin:4px 0" id="snew-note"></p>
     <div class="row" style="gap:8px;margin:6px 0"><label>보기 <select id="snew-view"><option value="new">새로 생김(직전 확인엔 없었음)</option><option value="all">3개 연도 충족인데 DB에 없는 종목 전체</option><option value="gone">사라짐(DB에 있는데 3개 연도 추정 빠짐 · 참고만)</option></select></label>
-      <button class="primary" id="snew-add">체크한 종목 DB에 추가하고 바로 받기</button> <button id="snew-now">지금 전체 다시 확인</button> <span class="muted" id="snew-msg"></span></div>
+      <button class="primary" id="snew-add">체크한 종목 DB에 추가하고 바로 받기</button> <span class="muted" id="snew-msg"></span></div>
     <div class="tablewrap" style="max-height:420px;overflow:auto"><table id="snew-table"></table></div>
   </div>
   <div class="card">
@@ -1575,7 +1575,7 @@ const SNEW = new Set();
 function renderSNew(){ const S = SCREEN || {}; const ty = S.target_years || [];
   $('#snew-years').textContent = ty.length ? `(올해~내후년 ${ty[0]}~${ty[2]}년 추정이 모두 있음 = 앱 DB 기준)` : '';
   const au = S.auto || {};
-  $('#snew-note').innerHTML = `마지막 전체 확인 ${esc(au.full_finished_at || '없음')} · 화면 서버가 <b>${au.days || 30}일마다 자동</b>으로 전체 상장 종목을 다시 확인합니다(자동 수집이 쉴 때, 20~40분). ` +
+  $('#snew-note').innerHTML = `마지막 전체 확인 <b>${esc(au.full_finished_at || '없음')}</b> · 다음 자동 확인 <b>${esc(au.next || '–')}</b>(매달 ${au.day || 1}일 — 그날 PC가 꺼져 있으면 다음에 켰을 때, 자동 수집이 쉴 때 20~40분). 바로 확인하려면 위의 <b>[컨센서스 확인]</b>(전체 다시 체크). ` +
     `'새로 생김' = 직전 확인 때는 3개 연도 중 빠진 해가 있었는데 이번에 모두 생긴 종목(처음 확인한 종목은 기준선이라 제외). 증권사 2곳 이상이면 <b>권장</b>. 상장 유지 위험 '제외'는 체크할 수 없습니다.`;
   const v = $('#snew-view').value;
   const rows = v==='gone' ? (S.gone||[]) : v==='all' ? (S.full_not_db||[]) : (S.new_full||[]);
@@ -1598,10 +1598,6 @@ $('#snew-add').onclick = () => { if (!SERVED){ alert('「재무분석 열기」�
   if (!items.length){ alert('추가할 종목을 체크하세요.'); return; }
   if (!confirm(`${items.length}종목을 DB에 추가하고 지금 자료를 받을까요? (DART·컨센서스·주가, 종목당 1~2분)`)) return;
   SNEW.clear(); uStartBatch(items, '새로 생긴 컨센서스 종목'); document.querySelector('button[data-s="A"]')?.click(); };
-$('#snew-now').onclick = async () => { if (!SERVED){ alert('「재무분석 열기」로 연 화면에서 쓰세요.'); return; }
-  if (!confirm('전체 상장 종목의 컨센서스를 지금 다시 확인할까요? (20~40분, 그동안 화면은 그대로 쓸 수 있음)')) return;
-  try { const j = await (await fetch('/api/scan?full=1', {method:'POST'})).json(); $('#snew-msg').textContent = j.started ? '확인을 시작했습니다 — 위 상태 칸에 진행이 보입니다.' : '이미 확인이 진행 중입니다.'; if (typeof pollScan==='function') pollScan(true); }
-  catch(e){ $('#snew-msg').textContent = '시작 실패: ' + e.message; } };
 renderSNew();
 (()=>{ const n = (SCREEN.new_full||[]).length; if (n) $('#newcons').innerHTML = `<div class="warnbox" style="border-left-color:var(--accent)"><b>새로 생긴 컨센서스 종목 ${n}곳</b> — 올해~내후년 추정이 모두 생긴 종목이 앱 DB 밖에 있습니다. <a href="#" onclick="document.querySelector('button[data-s=&quot;I&quot;]').click();return false">I탭에서 확인</a></div>`; })();
 

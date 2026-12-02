@@ -915,7 +915,7 @@ def _collector_loop():
 
 
 def auto_scan_round():
-    """매달 자동으로 전체 상장 종목의 컨센서스 다시 확인(2026-12-02). 자동 수집이 쉬고 있을 때만 시작(WiseReport에 부담을 겹치지 않게)"""
+    """매달 1일 자동으로 전체 상장 종목의 컨센서스 다시 확인(2026-12-02, 그날 꺼져 있었으면 다음에 켰을 때). 자동 수집이 쉬고 있을 때만 시작"""
     from . import screener
     if COLLECTOR.get("state") == "수집 중" or not screener.auto_due():
         return False

@@ -16,7 +16,7 @@
 4) 결과는 data/consensus_scan.json 에 저장. 7일 안에 확인한 종목은 다시 묻지 않는다(중간에 끊겨도 이어서 진행).
 5) (2026-12-02) 앱 DB 기준인 '올해~내후년 3개 연도 추정이 모두 있음'(full3)을 종목마다 판정하고 직전 상태와 비교 →
    '새로 생김'(직전엔 미달, 이번에 충족, DB에 없음)·'3개 연도 충족인데 DB에 없음'·'사라짐'(DB에 있는데 빠짐, 참고만).
-   화면 서버가 매달(30일) 자동으로 전체 다시 확인. 화면 I탭에서 언제든 바로 확인 가능.
+   화면 서버가 매달 1일 자동으로 전체 다시 확인(꺼져 있었으면 다음에 켰을 때). 화면 I탭 [컨센서스 확인]으로 언제든 바로 확인.
 
 재무 자료를 DB에 넣지 않는다. DB에 넣는 것은 사용자가 고른 종목만(기본 목록 추가 또는 수집).
 """
@@ -196,18 +196,26 @@ def _mark_full3(item, prev):
         item["full_since"] = item["became_full"] = None
 
 
-AUTO_DAYS = 30                 # 매달 자동으로 전체 다시 확인(2026-12-02 사용자 결정)
+AUTO_DAY = 1                   # 매달 1일 자동 전체 확인(2026-12-02 사용자 결정: 날짜를 정해 확인 가능하게).
+# 분기 보고서 마감(5/15·8/14·11/14)·사업보고서 마감(3/31) 뒤 증권사 추정이 1~2주 안에 많이 바뀌므로 다음 달 1일이면 대부분 반영
 
 
-def auto_due():
-    """자동 전체 확인을 할 때인가: 한 번도 전체 확인을 안 했거나 마지막 전체 확인이 30일 넘음"""
-    last = load().get("full_finished_at")
+def next_auto_date(last=None):
+    """다음 자동 전체 확인 날짜 = 마지막 전체 확인 다음 달 1일(그날 PC가 꺼져 있으면 다음에 켰을 때)"""
+    last = last if last is not None else load().get("full_finished_at")
     if not last:
-        return True
+        return dt.date.today()
     try:
-        return (dt.datetime.now() - dt.datetime.fromisoformat(last)).days >= AUTO_DAYS
+        d = dt.datetime.fromisoformat(last).date()
     except ValueError:
-        return True
+        return dt.date.today()
+    y, m = (d.year + 1, 1) if d.month == 12 else (d.year, d.month + 1)
+    return dt.date(y, m, AUTO_DAY)
+
+
+def auto_due(today=None):
+    """자동 전체 확인을 할 때인가: 전체 확인 기록이 없거나 오늘이 다음 자동 확인 날짜 이후"""
+    return (today or dt.date.today()) >= next_auto_date()
 
 
 def start(full=False, auto=False):
@@ -255,7 +263,8 @@ def results(conn=None):
             for c, v in checked.items() if c in in_db and "full3" in v and not v.get("full3")]
     return {"rows": rows, "target_years": [cy, cy + 1, cy + 2], "new_full": sorted(new_full, key=lambda x: x["became_full"] or "", reverse=True),
             "full_not_db": sorted(full_not_db, key=lambda x: -(x["n_estimates"] or 0)), "gone": gone,
-            "auto": {"days": AUTO_DAYS, "full_finished_at": data.get("full_finished_at"), "due": auto_due()},
+            "auto": {"day": AUTO_DAY, "full_finished_at": data.get("full_finished_at"), "next": next_auto_date(data.get("full_finished_at")).isoformat(),
+                     "due": auto_due()},
             "summary": {
         "total_listed": data.get("total_listed", 0), "source": data.get("source"),
         "excluded": {k: len(v) for k, v in data.get("excluded", {}).items()},

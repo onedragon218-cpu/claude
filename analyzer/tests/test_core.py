@@ -1105,6 +1105,10 @@ class T(unittest.TestCase):
             data["full_finished_at"] = __import__("datetime").datetime.now().isoformat(" ", "seconds")
             screener.save(data)
             self.assertFalse(screener.auto_due())
+            import datetime as _d
+            self.assertEqual(screener.next_auto_date("2026-12-02 03:00:00"), _d.date(2027, 1, 1))     # 다음 달 1일
+            self.assertEqual(screener.next_auto_date("2026-05-31 23:00:00"), _d.date(2026, 6, 1))
+            self.assertTrue(screener.auto_due(_d.date(2099, 1, 1)))
             with mock.patch.object(screener, "auto_due", lambda: True), mock.patch.object(screener, "start", lambda **k: True):
                 server.COLLECTOR["state"] = "수집 중"
                 self.assertFalse(server.auto_scan_round())                    # 자동 수집 중이면 기다림
