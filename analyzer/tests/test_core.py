@@ -569,6 +569,9 @@ class T(unittest.TestCase):
         self.assertAlmostEqual(im["pbr"], 0.5)
         self.assertAlmostEqual(im["roe_w1"], 0.04)
         self.assertAlmostEqual(im["ev_now"], 700 / 120)
+        self.assertEqual([c["year"] for c in im["cons_roe"]], [2026])       # 앞으로 3년 중 있는 해만
+        self.assertAlmostEqual(im["cons_med"], 100 / 1050)                  # 보정 순이익 ÷ 평균 자본(1000→1100)
+        self.assertEqual((im["nroe_min"], im["ev_min_n"]), (3, 5))
 
     def test_stability_warning_only_recent_5_years(self):
         pipeline.import_seed(self.conn, "086900", 2026)

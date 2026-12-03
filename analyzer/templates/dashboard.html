@@ -483,6 +483,7 @@ code{background:var(--surface-2);padding:1px 5px;border-radius:4px;font-size:12.
     <p class="muted" style="margin:0 0 8px">리서치 참고자료이며 투자자문이 아님 · 주가 예측이 아님</p>
     <h2 style="margin:0">가치 7방법 <span class="muted" style="font-size:14px;font-weight:400">주당 가치(원) · ① DCF ② RIM ③ 자산가치 ④ 스트레스 ⑤ 재무위험 ⑥ 정상 ROE RIM ⑦ EV/EBITDA 자기 배수</span></h2>
     <p class="muted" id="o-note" style="margin:6px 0"></p>
+    <div id="o-imp" style="margin:10px 0;padding:12px 14px;border:1px solid var(--border);border-left:4px solid var(--accent);border-radius:8px;background:var(--surface-2)"></div>
     <div class="row" style="gap:12px;align-items:flex-end;flex-wrap:wrap;margin:8px 0">
       <label>Ke 가산(%, 국고채 10년 + β×ERP)<input id="o-ke" type="number" step="0.1" style="width:90px"></label>
       <label>WACC(%, 비우면 G 화면 연도별)<input id="o-wacc" type="number" step="0.1" style="width:110px"></label>
@@ -1958,7 +1959,9 @@ function v5compute(p){
   const imp = {why:null};
   if (last==null || price==null) imp.why = '실적 또는 현재가 없음';
   else { const L = G(last), ke = [last+1, last].map(y=>out[y]&&out[y].ke).find(v=>v!=null) ?? null;
-    Object.assign(imp, {year:last, ke, nroe:out[last].nroe, nroe_n:out[last].nroe_n, roe3:out[last].roe3});
+    Object.assign(imp, {year:last, ke, nroe:out[last].nroe, nroe_n:out[last].nroe_n, roe3:out[last].roe3, nroe_min:NMIN, ev_min_n:EMIN});
+    imp.cons_roe = order.filter(y=>G(y).kind!=='실적' && y>last).slice(0,3).map(y=>({year:y, roe:out[y].roe ?? null, raw:G(y).roe_raw ?? null}));
+    { const vals = imp.cons_roe.map(c=>c.roe).filter(v=>v!=null); imp.cons_med = v5med(vals); imp.cons_n = vals.length; }
     if (L.shares && L.eq>0 && ke!=null){ const pbr = price*L.shares/L.eq; imp.pbr = pbr; imp.roe_w1 = ke*pbr; }
     if (L.shares && L.nd!=null && L.op!=null && L.da!=null){ const eb = L.op + L.da; imp.ebitda = eb; imp.ev_now = eb<=0 ? null : (price*L.shares + L.nd + (L.nci||0))/eb;
       imp.ev_med = out[last].ev_med; imp.ev_min = out[last].ev_min; imp.ev_n = out[last].ev_n; } }
@@ -1974,10 +1977,26 @@ function v5fillInputs(){ const df = V5.defaults || {rec:{}};
   [['cash','#o-r-cash'],['recv','#o-r-recv'],['inv','#o-r-inv'],['land','#o-r-land'],['bldg','#o-r-bldg']].forEach(([k,id])=>$(id).value = Math.round(df.rec[k]*100)); }
 function v5impHtml(m){
   if (!m) return '';
-  if (m.why) return `<br>역산: 계산 못 함(${esc(m.why)})`;
+  if (m.why) return `<b>역산</b> <span class="muted">계산 못 함(${esc(m.why)})</span>`;
   const pc = v => v==null ? '–' : (v*100).toFixed(1)+'%', x = v => v==null ? '–' : v.toFixed(1)+'배';
-  let t = `<br><b>역산(${m.year}년말 자본 기준)</b> — 현재 주가가 가정하는 영속 ROE: <b>${pc(m.roe_w1)}</b> ↔ 실적 ROE ${NROE_TXT()} 중앙값 <b>${pc(m.nroe)}</b>${m.nroe_n!=null?`(${m.nroe_n}년)`:''} · 최근 3년 평균 ${pc(m.roe3)} · PBR ${m.pbr==null?'–':m.pbr.toFixed(2)+'배'} · Ke ${pc(m.ke)}`;
-  t += `<br><b>지금 EV/EBITDA ${x(m.ev_now)}</b> ↔ 과거 연말 배수 최저 ${x(m.ev_min)} · 중앙 ${x(m.ev_med)}${m.ev_n?`(${m.ev_n}년)`:''}`;
+  const big = (v, f) => `<span style="font-size:20px;font-weight:700">${f(v)}</span>`;
+  const lack = (n, need) => ` <span class="muted">(${n??0}년 · ${need}년 이상 필요)</span>`;
+  const chip = (txt, cls) => ` <span class="badge ${cls}" style="font-size:12px">${txt}</span>`;
+  const cmp = (imp, ref, nm) => { if (imp==null || ref==null) return ''; const d = imp - ref;
+    return d < -0.01 ? chip(`${nm}보다 낮게 반영`, 'b-OK') : d > 0.01 ? chip(`${nm}보다 높게 반영`, 'b-WARN') : chip(`${nm}과 비슷`, 'b-INFO'); };
+  const cell = (label, body) => `<div style="min-width:150px"><div class="muted" style="font-size:12px">${label}</div>${body}</div>`;
+  const row = items => `<div style="display:flex;flex-wrap:wrap;gap:14px 28px;align-items:flex-end;margin:4px 0 10px">${items.join('')}</div>`;
+  const cons = (m.cons_roe||[]), consTxt = cons.length ? cons.map(c=>`<span title="원래 증권사 ROE ${c.raw==null?'없음':c.raw.toFixed(1)+'%'}">${c.year}E ${pc(c.roe)}</span>`).join(' · ') : '컨센서스 없음';
+  let t = `<div style="font-weight:700;margin-bottom:6px">역산 — 지금 주가가 가정하는 것 <span class="muted" style="font-weight:400;font-size:12px">${m.year}년말 자본 기준 · PBR ${m.pbr==null?'–':m.pbr.toFixed(2)+'배'} · Ke ${pc(m.ke)}</span></div>`;
+  t += row([
+    cell('시장이 가정하는 영속 ROE', big(m.roe_w1, pc)),
+    cell(`실적 ROE ${NROE_TXT()} 중앙값`, (m.nroe==null ? big(null, pc) + lack(m.nroe_n, m.nroe_min) : big(m.nroe, pc) + ` <span class="muted">(${m.nroe_n}년)</span>`) + cmp(m.roe_w1, m.nroe, '실적') + `<div class="muted" style="font-size:12px">최근 3년 평균 ${pc(m.roe3)}</div>`),
+    cell('앞으로 3년 컨센서스 ROE(보정) 중앙값', big(m.cons_med, pc) + (m.cons_n ? ` <span class="muted">(${m.cons_n}개 연도)</span>` : '') + cmp(m.roe_w1, m.cons_med, '컨센서스') + `<div class="muted" style="font-size:12px">${consTxt}</div>`)]);
+  const evc = (m.ev_now==null || m.ev_med==null) ? '' : m.ev_now <= m.ev_min ? chip('과거 최저 이하', 'b-OK') : m.ev_now < m.ev_med ? chip('과거 중앙보다 낮음', 'b-OK') : m.ev_now > m.ev_med ? chip('과거 중앙보다 높음', 'b-WARN') : chip('과거 중앙과 같음', 'b-INFO');
+  t += row([
+    cell('지금 EV/EBITDA', big(m.ev_now, x) + evc),
+    cell('과거 연말 배수 최저 · 중앙', m.ev_med==null ? big(null, x) + lack(m.ev_n, m.ev_min_n) : `<span style="font-size:20px;font-weight:700">${x(m.ev_min)} · ${x(m.ev_med)}</span> <span class="muted">(${m.ev_n}년)</span>`)]);
+  t += `<div class="muted" style="font-size:12px">영속 ROE = Ke × PBR(초과이익이 줄지 않는다고 볼 때 지금 주가를 설명하는 ROE). '낮게/높게 반영' = 차이 1%p 넘을 때. 컨센서스 ROE = 보정(×0.83) 순이익 ÷ 평균 자본(②와 같은 값, 마우스를 올리면 증권사 원래 값). 추정 증권사가 1곳뿐이면 1곳의 의견임.</div>`;
   return t;
 }
 const NROE_TXT = () => `최근 ${(V5.nroe_years||[5])[0]}년`;
@@ -1986,8 +2005,9 @@ function renderO(){
   const p = v5params(), R = v5compute(p), price = V5.price;
   const years = V5.order.filter(y=>y>=BY-10), last = V5.last;   // 기준 연도로부터 과거 10년 + 전망
   const nShare = years.filter(y=>V5.inputs[String(y)].shares!=null).length;
+  $('#o-imp').innerHTML = v5impHtml(R.implied);
   $('#o-note').innerHTML = `현재가 ${price==null?'없음':fmt(price,'원')+'원'} · 세율 = 법정 한계세율(지방세 포함, 연도별) · g = ${((V5.g||0)*100).toFixed(1)}% · 컨센서스 이익 ×${V5.cut[0]} (3개월 사이 ${-V5.cut[2]}% 넘게 깎였으면 ×${V5.cut[1]}) · ④ 불황 영업이익 = ${V5.stress_from}~${V5.stress_to} 중 자료가 있는 ${V5.stress_n}년의 하위 ${V5.stress_pct*100}% 값 ${V5.stress_op==null?'없음':fmt(V5.stress_op/1e8,'억원')+'억('+V5.stress_year+')'}.` +
-    v5impHtml(R.implied) + (nShare===0 ? ' <b>주식수(발행주식 − 자사주)가 없어 주당 가치를 계산하지 못했습니다 — DART 키가 있는 PC에서 「지금 갱신」을 하면 DART 주식총수를 받아 채웁니다.</b>' : '');
+    (nShare===0 ? ' <b>주식수(발행주식 − 자사주)가 없어 주당 가치를 계산하지 못했습니다 — DART 키가 있는 PC에서 「지금 갱신」을 하면 DART 주식총수를 받아 채웁니다.</b>' : '');
   const ds = [];
   O_METH.forEach(([k, nm, col])=>{
     const data = years.map(y=>R[y][k]==null ? null : R[y][k]);

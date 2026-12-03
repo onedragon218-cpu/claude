@@ -58,7 +58,13 @@ def implied(data, rows):
         return {"why": "실적 또는 현재가 없음"}
     L, ly = Y[acts[-1]], acts[-1]
     ke = next((rows[y]["ke"] for y in (ly + 1, ly) if rows.get(y, {}).get("ke") is not None), None)   # 올해 Ke(없으면 마지막 실적 연도)
-    out = {"year": ly, "ke": ke, "nroe": rows[ly].get("nroe"), "nroe_n": rows[ly].get("nroe_n"), "roe3": rows[ly].get("roe3")}
+    out = {"year": ly, "ke": ke, "nroe": rows[ly].get("nroe"), "nroe_n": rows[ly].get("nroe_n"), "roe3": rows[ly].get("roe3"),
+           "nroe_min": NROE_MIN, "ev_min_n": EV_MIN}
+    # 앞으로 3년(마지막 실적 다음 해부터) 컨센서스 ROE — 보정(×0.83) 순이익 ÷ 평균 자본(②와 같은 값), 원래 증권사 값은 참고
+    fut = [y for y in data["order"] if Y[y]["kind"] != "실적" and y > ly][:3]
+    out["cons_roe"] = [{"year": y, "roe": rows[y].get("roe"), "raw": Y[y].get("roe_raw")} for y in fut]
+    vals = [c["roe"] for c in out["cons_roe"] if c["roe"] is not None]
+    out["cons_med"], out["cons_n"] = _median(vals), len(vals)
     sh, eq = L.get("shares"), L.get("eq")
     if sh and eq and eq > 0 and ke is not None:
         pbr = price * sh / eq
@@ -435,7 +441,8 @@ def inputs(conn, code, P, vrows=None):
                     "da": L.get("da"), "div": L.get("div") or 0, "interest": L.get("interest"),
                     "interest_src": L.get("interest_src"), "mat1": L.get("mat1"), "mat2": L.get("mat2"), "mat3": L.get("mat3"),
                     "rf": (g or {}).get("rf") or rf.get(y, rf.get(max(rf)) if rf else None),
-                    "wacc": (g or {}).get("wacc") or latest.get("wacc"), "lease": latest.get("lease")}
+                    "wacc": (g or {}).get("wacc") or latest.get("wacc"), "lease": latest.get("lease"),
+                    "roe_raw": cons.get((y, "roe"))}
     price = v(cy, "price_close", "ASOF")
     return {"years": years, "order": sorted(years), "last": last, "price": price, "price_date": None,
             "stress_from": cy - STRESS_YEARS, "stress_to": cy - 1, "g": _g()}
