@@ -152,7 +152,7 @@ def payload(conn, code, base_year=None, last_run=None):
         "fairper": TM.run("Q탭", lambda: _safe(lambda: __import__("analyzer.fairper", fromlist=["payload"]).payload(conn, code, P, fp_rows))),
         "peerrank": G("업종 안 순위(전체)", lambda: _safe(lambda: __import__("analyzer.peerrank", fromlist=["compute"]).compute(conn, P))),
         "upvalue": G("P·U탭 전체 회사", lambda: _safe(lambda: __import__("analyzer.upvalue", fromlist=["rows"]).rows(conn, P))),
-        "value5": TM.run("O탭 가치 5방법", lambda: _safe(lambda: __import__("analyzer.value5", fromlist=["payload"]).payload(conn, code, P, vres["rows"]))),
+        "value5": TM.run("O탭 가치 7방법", lambda: _safe(lambda: __import__("analyzer.value5", fromlist=["payload"]).payload(conn, code, P, vres["rows"]))),
         "biz": TM.run("L탭 사업부", lambda: __import__("analyzer.segments", fromlist=["payload"]).payload(conn, code, comp["name"] if comp else code, P)),
         "screen": G("I탭 종목 찾기", lambda: __import__("analyzer.screener", fromlist=["results"]).results(conn)),
         "universe": G("검색 목록", lambda: [{"code": c, "name": n} for c, n in __import__("analyzer.universe", fromlist=["load"]).load()]),

@@ -541,6 +541,35 @@ class T(unittest.TestCase):
         ke = 0.08
         self.assertAlmostEqual(r["rim"], (1000 + (0.01 - ke) * 1000 * 0.6 / (1 + ke - 0.6)) / 10)
 
+    def test_value5_normal_roe_and_ev_multiple(self):
+        from analyzer import value5
+        Y = {}
+        for y, ni, px in zip(range(2019, 2026), (50, 100, 150, 80, 40, 30, 20), (30, 40, 50, 60, 70, 80, 90)):
+            Y[y] = dict(year=y, kind="실적", op=100.0, da=20.0, ni=float(ni), eq=1000.0, liab=0.0, nci=0.0, shares=10.0, nd=200.0,
+                        px_raw=float(px), rf=0.03, wacc=0.08, tax=0.22, fcff=None)
+        Y[2026] = dict(year=2026, kind="전망", op=200.0, da=20.0, ni=100.0, div=0.0, shares=10.0, nd=200.0, nci=0.0, rf=0.03, wacc=0.08, tax=0.22)
+        data = {"years": Y, "order": sorted(Y), "price": 50.0, "stress_from": 2006, "stress_to": 2025, "g": 0.0}
+        out = value5.compute(data)
+        R = out["rows"]
+        # ⑥ 2021~2025 ROE .15 .08 .04 .03 .02 → 중앙값 .04, 최근 3년 평균 .03
+        self.assertAlmostEqual(R[2025]["nroe"], 0.04)
+        self.assertAlmostEqual(R[2025]["roe3"], 0.03)
+        ke, w = 0.08, 0.6
+        self.assertAlmostEqual(R[2025]["nrim"], (1000 + (0.04 - ke) * 1000 * w / (1 + ke - w)) / 10)
+        self.assertAlmostEqual(R[2025]["nrim_w1"], 1000 * 0.04 / ke / 10)
+        self.assertIsNone(R[2020].get("nrim"))           # 2년뿐 → 빈칸
+        self.assertIn("nrim", R[2026]["why"])            # 전망 연도는 계산 안 함
+        # ⑦ 연말 배수 = (10 × 종가 + 200) ÷ 120 → 2019 4.17 … 2025 9.17, 7년 중앙 6.67(2022), 최저 4.17
+        self.assertAlmostEqual(R[2025]["ev_med"], 800 / 120)
+        self.assertAlmostEqual(R[2025]["ev"], (120 * 800 / 120 - 200) / 10)       # 60원
+        self.assertAlmostEqual(R[2025]["ev_lo"], (120 * 500 / 120 - 200) / 10)    # 30원
+        self.assertIn("ev", R[2022]["why"])              # 4년뿐 → 빈칸
+        self.assertAlmostEqual(R[2026]["ev"], (220 * 800 / 120 - 200) / 10)       # 전망 = 보정 영업이익 + 감가상각, 배수는 2025년까지
+        im = out["implied"]                              # PBR = 50 × 10 ÷ 1000 = 0.5
+        self.assertAlmostEqual(im["pbr"], 0.5)
+        self.assertAlmostEqual(im["roe_w1"], 0.04)
+        self.assertAlmostEqual(im["ev_now"], 700 / 120)
+
     def test_stability_warning_only_recent_5_years(self):
         pipeline.import_seed(self.conn, "086900", 2026)
         st = report.payload(self.conn, "086900", 2026)["stability"]

@@ -1,4 +1,4 @@
-"""화면 O「가치 5방법」 — DCF · RIM · 자산가치 · 스트레스 · 재무위험 (사용자 지시 2026-11-08)
+"""화면 O「가치 7방법」 — DCF · RIM · 자산가치 · 스트레스 · 재무위험 (사용자 지시 2026-11-08) · ⑥ 정상 ROE RIM · ⑦ EV/EBITDA 자기 배수 (2026-12-03)
 
 자료(읽기 전용, 기존 표·계산은 바꾸지 않음)
 - facts(DB): 매출·영업이익·지배순이익·지배자본·자본·부채총계·현금(+단기금융)·차입 합계·리스(본문)·이자지급·CAPEX·감가상각
@@ -26,6 +26,50 @@ DEFAULTS = {"ke_premium": 0.05, "wacc": None, "omega": 0.6,
 CUT_NORMAL, CUT_DEEP, DEEP_DROP = 0.83, 0.73, -5.0
 STRESS_YEARS = 20          # ④ 불황 영업이익: 올해 기준 과거 20년(자료가 없으면 있는 범위)
 STRESS_PCT = 0.20
+NROE_YEARS, NROE_MIN = 5, 3   # ⑥ 정상 ROE = 최근 5개 실적 연도 ROE 중앙값(3년 이상 있을 때)
+EV_YEARS, EV_MIN = 10, 5      # ⑦ 자기 배수 = 최근 10개 실적 연도 연말 EV/EBITDA 중 최저·중앙(5년 이상 있을 때)
+
+
+def _median(xs):
+    xs = sorted(xs)
+    n = len(xs)
+    return None if not n else (xs[n // 2] if n % 2 else (xs[n // 2 - 1] + xs[n // 2]) / 2)
+
+
+def _rim(eq, roe, ke, w, sh):
+    return (eq + (roe - ke) * eq * w / (1 + ke - w)) / sh
+
+
+def ev_multiple(r):
+    """그해 연말 EV/EBITDA = (당시 실제 종가 × 주식수(자사주 제외) + 순차입금(리스 포함) + 비지배지분) ÷ (영업이익 + 감가상각)"""
+    if None in (r.get("px_raw"), r.get("shares"), r.get("nd"), r.get("op"), r.get("da")):
+        return None
+    eb = r["op"] + r["da"]
+    if eb <= 0:
+        return None
+    return (r["px_raw"] * r["shares"] + r["nd"] + (r.get("nci") or 0)) / eb
+
+
+def implied(data, rows):
+    """현재 주가가 가정하는 영속 ROE(역산)와 지금 EV/EBITDA. 기준 = 마지막 실적 연도 자본·순차입금·EBITDA."""
+    Y, price = data["years"], data["price"]
+    acts = [y for y in data["order"] if Y[y]["kind"] == "실적"]
+    if not acts or price is None:
+        return {"why": "실적 또는 현재가 없음"}
+    L, ly = Y[acts[-1]], acts[-1]
+    ke = next((rows[y]["ke"] for y in (ly + 1, ly) if rows.get(y, {}).get("ke") is not None), None)   # 올해 Ke(없으면 마지막 실적 연도)
+    out = {"year": ly, "ke": ke, "nroe": rows[ly].get("nroe"), "nroe_n": rows[ly].get("nroe_n"), "roe3": rows[ly].get("roe3")}
+    sh, eq = L.get("shares"), L.get("eq")
+    if sh and eq and eq > 0 and ke is not None:
+        pbr = price * sh / eq
+        out["pbr"] = pbr
+        out["roe_w1"] = ke * pbr                               # 주가 = 자본 × ROE ÷ Ke 를 ROE로 푼 값
+    if sh and L.get("nd") is not None and L.get("op") is not None and L.get("da") is not None:
+        eb = L["op"] + L["da"]
+        out["ebitda"] = eb
+        out["ev_now"] = None if eb <= 0 else (price * sh + L["nd"] + (L.get("nci") or 0)) / eb
+        out.update(ev_med=rows[ly].get("ev_med"), ev_min=rows[ly].get("ev_min"), ev_n=rows[ly].get("ev_n"))
+    return out
 
 
 # ---------- 저장된 DART 재무제표 원본에서 추가 계정 읽기 ----------
@@ -323,9 +367,8 @@ def inputs(conn, code, P, vrows=None):
         sc, sp = v(y, "shares_common"), v(y, "shares_pref")
         tc, tp = v(y, "treasury_common"), v(y, "treasury_pref")
         shares = (sc + (sp or 0) - (tc or 0) - (tp or 0)) if sc else None
-        da = v(y, "acc_da_total")
-        if da is None and v(y, "acc_dep") is not None:
-            da = v(y, "acc_dep") + (v(y, "acc_amort") or 0) + (v(y, "acc_rou_dep") or 0)
+        from . import standards as _st          # 화면 H·M과 같은 규칙: 합계 줄 → 감가+무형+사용권 → WiseReport EBITDA − 영업이익
+        da, da_note = _st.da_amount(lambda yy, k: v(yy, k), y, _st.wr_ebitda(conn, code, y), v(y, "acc_op"))
         lease_face = v(y, "acc_lease_face") or 0
         lease_x = no.get("lease") or v(y, "acc_lease_xbrl")
         lease_add = (lease_x or 0) if not lease_face else 0     # 본문에 리스부채가 없으면 주석 값을 순차입금에 더함
@@ -349,7 +392,7 @@ def inputs(conn, code, P, vrows=None):
             "interest_src": "XBRL 이자비용" if interest_x is not None else ("현금흐름표 이자 지급" if interest_cf is not None else None),
             "mat1": fa.get("debt_cur"), "mat2": no.get("mat2"), "mat3": no.get("mat3"),
             "rf": rf.get(y) if y in rf else rf.get(max([k for k in rf if k <= y], default=min(rf)) if rf else None),
-            "wacc": wacc.get(y),
+            "wacc": wacc.get(y), "px_raw": v(y, "price_close_raw"), "da_note": da_note,
         }
     # 공통 재료는 가치평가(G)와 같은 값을 쓴다(같은 이름이면 같은 식): 세율·FCFF·주식수·순차입금·비지배지분·WACC·Ke 기준 금리
     G = {r["year"]: r for r in (vrows or [])}
@@ -426,6 +469,11 @@ def compute(data, params=None):
         else:
             fcff[y] = None if r["op"] is None or r.get("tax") is None else r["op"] * (1 - r["tax"])   # 설비투자 = 감가상각, 운전자본 증가 0
     eq = {}
+    roes, evm = {}, {}
+    acts = [y for y in order if Y[y]["kind"] == "실적"]
+    last = acts[-1] if acts else None
+    for y in acts:
+        evm[y] = ev_multiple(Y[y])
     bad, bad_y, bad_n = stress_op(data)
     for y in order:
         r = Y[y]
@@ -446,6 +494,8 @@ def compute(data, params=None):
                 eq[y] = e0 + r["ni"] - (r.get("div") or 0)
                 roe = r["ni"] / ((e0 + eq[y]) / 2)
         res["roe"], res["eq"], res["ke"], res["wacc"] = roe, eq[y], ke, wacc
+        if r["kind"] == "실적":
+            roes[y] = roe
         # ① DCF
         if r["kind"] == "실적":
             win = [fcff[t] for t in range(y - 4, y + 1) if fcff.get(t) is not None]
@@ -468,6 +518,42 @@ def compute(data, params=None):
             w = p["omega"]
             res["rim"] = (eq[y] + (roe - ke) * eq[y] * w / (1 + ke - w)) / sh
             res["rim_w1"] = (eq[y] + (roe - ke) * eq[y] / ke) / sh
+        # ⑥ 정상 ROE RIM(실적 연도만 — 컨센서스를 쓰지 않는 방법)
+        if r["kind"] != "실적":
+            res["why"]["nrim"] = "실적 연도만 계산(컨센서스를 쓰지 않는 방법)"
+        else:
+            win = [roes[t] for t in range(y - NROE_YEARS + 1, y + 1) if roes.get(t) is not None]
+            res["nroe_n"] = len(win)
+            if len(win) >= NROE_MIN:
+                res["nroe"] = _median(win)
+            r3 = [roes.get(t) for t in (y - 2, y - 1, y)]
+            res["roe3"] = sum(r3) / 3 if None not in r3 else None
+            if res.get("nroe") is None:
+                res["why"]["nrim"] = f"실적 ROE가 {NROE_MIN}년 미만({len(win)}년)"
+            elif None in (eq[y], ke) or sh is None:
+                res["why"]["nrim"] = "지배자본·Ke·주식수 중 없음"
+            else:
+                res["nrim"] = _rim(eq[y], res["nroe"], ke, p["omega"], sh)
+                res["nrim_w1"] = (eq[y] + (res["nroe"] - ke) * eq[y] / ke) / sh
+        # ⑦ EV/EBITDA 자기 배수
+        base = y if r["kind"] == "실적" else last
+        res["ev_mult"] = evm.get(y)
+        win = [evm[t] for t in range(base - EV_YEARS + 1, base + 1) if evm.get(t) is not None] if base else []
+        res["ev_n"] = len(win)
+        eb = None if r.get("op") is None or r.get("da") is None else r["op"] + r["da"]
+        res["ebitda"] = eb
+        if len(win) < EV_MIN:
+            res["why"]["ev"] = f"연말 EV/EBITDA가 {EV_MIN}년 미만({len(win)}년)"
+        elif eb is None:
+            res["why"]["ev"] = "영업이익·감가상각 중 없음"
+        elif eb <= 0:
+            res["why"]["ev"] = "EBITDA 0 이하"
+        elif sh is None or nd is None:
+            res["why"]["ev"] = "주식수·순차입금 중 없음"
+        else:
+            res["ev_med"], res["ev_min"] = _median(win), min(win)
+            res["ev"] = (eb * res["ev_med"] - nd - nci) / sh
+            res["ev_lo"] = (eb * res["ev_min"] - nd - nci) / sh
         # ③ 자산가치(실적 연도만)
         if r["kind"] != "실적":
             res["why"]["asset"] = "전망 연도 자산 명세 없음"
@@ -496,12 +582,12 @@ def compute(data, params=None):
             short = max(0.0, 3 * r["interest"] + r["mat1"] + r["mat2"] + r["mat3"] - 3 * fn)
             res["shortfall"] = short
             res["risk"] = 0.0 if res["stress_raw"] <= 0 else res["stress_raw"] * sh / (sh + short / price)
-        for k in ("dcf", "rim", "asset", "stress", "risk"):
+        for k in ("dcf", "rim", "asset", "stress", "risk", "nrim", "ev"):
             if k in res and res[k] is not None and res[k] < 0:
                 res[k] = 0.0
                 res.setdefault("no_equity", []).append(k)
         out[y] = res
-    return {"rows": out, "params": p, "stress_op": bad, "stress_year": bad_y, "stress_n": bad_n}
+    return {"rows": out, "params": p, "stress_op": bad, "stress_year": bad_y, "stress_n": bad_n, "implied": implied(data, out)}
 
 
 def payload(conn, code, P, vrows):
@@ -516,4 +602,5 @@ def payload(conn, code, P, vrows):
             "g": data.get("g", 0.0), "stress_from": data["stress_from"], "stress_to": data["stress_to"], "stress_pct": STRESS_PCT,
             "cut": [CUT_NORMAL, CUT_DEEP, DEEP_DROP], "result": {str(y): r for y, r in res["rows"].items()},
             "stress_op": res["stress_op"], "stress_year": res["stress_year"], "stress_n": res["stress_n"],
+            "nroe_years": [NROE_YEARS, NROE_MIN], "ev_years": [EV_YEARS, EV_MIN],
             "disclaimer": "리서치 참고자료이며 투자자문이 아님 · 주가 예측이 아님"}
