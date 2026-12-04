@@ -19,7 +19,7 @@ import re
 
 from .collectors import dart
 
-RISK_VER = 2
+RISK_VER = 3          # 3: 재무 체력(vital) 추가(2026-12-04)
 DANGER = ["관리종목", "상장폐지·실질심사", "감사의견 비적정", "회생·파산", "자본잠식 50% 이상", "자기자본 10억 미만",
           "매출액 기준 미달", "법차손 요건"]
 CAUTION = ["관리종목 지정 우려", "투자주의환기종목", "거래정지", "부분 자본잠식", "매출액 기준 근접", "법차손 근접"]
@@ -128,6 +128,44 @@ def from_annual(items, market=None, year=None):
     return []
 
 
+VITAL_GOOD = {"op_pos": 3, "debt_max": 2.0, "cur_min": 1.0}     # 좋음: 영업흑자 3/3 · 부채비율 ≤ 200% · 유동비율 ≥ 100%
+VITAL_WEAK = {"op_pos_max": 1, "debt_over": 4.0}               # 약함: 영업흑자 ≤ 1/3 또는 부채비율 > 400% 또는 자본총계 ≤ 0
+
+
+def vitality(items, year=None):
+    """직전 사업보고서 주요계정(3년 열) → 재무 체력. 1차 거르기용(10년 판단은 DB 추가 뒤 H·M탭)."""
+    for fs in ("CFS", "OFS"):
+        rows = [it for it in items if it.get("fs_div") == fs]
+        if not rows:
+            continue
+        def get(name, sj, col):
+            for it in rows:
+                if it.get("sj_div") == sj and _n(it.get("account_nm")) == name:
+                    return dart._num(it.get(col))
+            return None
+        cols = ("thstrm_amount", "frmtrm_amount", "bfefrmtrm_amount")
+        ops = [v for v in (get("영업이익", "IS", c) for c in cols) if v is not None]
+        nis = [v for v in (get("당기순이익", "IS", c) for c in cols) if v is not None]
+        liab, eq = get("부채총계", "BS", cols[0]), get("자본총계", "BS", cols[0])
+        ca, cl = get("유동자산", "BS", cols[0]), get("유동부채", "BS", cols[0])
+        fin = ca is None and cl is None          # 유동·비유동 구분이 없는 형식(은행·보험 등) → 부채비율 판정 안 함
+        out = {"basis": f"{year or ''} 사업보고서({'연결' if fs == 'CFS' else '별도'})".strip(),
+               "op_pos": sum(v > 0 for v in ops), "op_n": len(ops), "ni_pos": sum(v > 0 for v in nis), "ni_n": len(nis),
+               "debt": liab / eq if liab is not None and eq and eq > 0 else None, "cur": ca / cl if ca is not None and cl else None,
+               "equity": eq, "fin": fin}
+        if not ops or eq is None:
+            out["grade"] = "미확인"
+        elif eq <= 0 or (out["op_pos"] <= VITAL_WEAK["op_pos_max"]) or (not fin and out["debt"] is not None and out["debt"] > VITAL_WEAK["debt_over"]):
+            out["grade"] = "약함"
+        elif (out["op_n"] == 3 and out["op_pos"] == VITAL_GOOD["op_pos"] and (fin or (out["debt"] is not None and out["debt"] <= VITAL_GOOD["debt_max"]
+              and out["cur"] is not None and out["cur"] >= VITAL_GOOD["cur_min"]))):
+            out["grade"] = "좋음"
+        else:
+            out["grade"] = "보통"
+        return out
+    return {"grade": "미확인"}
+
+
 def level_of(flags):
     types = {f["type"] for f in flags}
     return "위험" if types & set(DANGER) else ("주의" if types & set(CAUTION) else "정상")
@@ -166,4 +204,4 @@ def assess(corp, today=None, market=None):
     for k, detail in from_annual(ann.get("list") or [], market, ay):
         flags.append({"type": k, "detail": detail, "date": None, "rcept_no": None})
     return {"checked": True, "level": level_of(flags), "flags": flags, "impairment": imp, "checked_at": today.isoformat(),
-            "ver": RISK_VER}
+            "ver": RISK_VER, "vital": vitality(ann.get("list") or [], ay)}

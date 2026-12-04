@@ -258,7 +258,8 @@ def results(conn=None):
         if not v.get("has"):
             continue
         rk = _risk_view(v)
-        rows.append(dict(risk_level=rk.get("level", "미확인"), risk_flags=rk.get("flags", []), risk_note=rk.get("note"),
+        rows.append(dict(risk_level=rk.get("level", "미확인"), risk_flags=rk.get("flags", []), risk_note=rk.get("note"), vital=rk.get("vital"),
+                         vital_grade=(rk.get("vital") or {}).get("grade", "미확인"),
                          impairment=rk.get("impairment"),
                          code=code, name=v.get("name"), market=v.get("market"), wics=v.get("wics"),
                          krx_sector=v.get("krx_sector"), n_estimates=v.get("n_estimates"),
@@ -274,7 +275,7 @@ def results(conn=None):
     pick = lambda c, v: dict(code=c, name=v.get("name"), market=v.get("market"), wics=v.get("wics"), n_estimates=v.get("n_estimates"),
                              years=v.get("years"), became_full=v.get("became_full"), full_since=v.get("full_since"), checked_at=v.get("checked_at"),
                              risk_level=_risk_view(v).get("level", "미확인"), risk_flags=_risk_view(v).get("flags", []),
-                             risk_note=_risk_view(v).get("note"), op_income=v.get("op_income"),
+                             risk_note=_risk_view(v).get("note"), vital=_risk_view(v).get("vital"), op_income=v.get("op_income"),
                              strong=(v.get("n_estimates") or 0) >= 2)
     full_not_db = [pick(c, v) for c, v in checked.items() if v.get("full3") and c not in in_db]
     new_full = [x for x in full_not_db if x["became_full"]]

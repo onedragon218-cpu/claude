@@ -261,6 +261,24 @@ class T(unittest.TestCase):
         self.assertEqual(k(ann(500e8, [-30e8, 5e8, 5e8], [50e8, 60e8, 100e8])), {"법차손 근접"})
         self.assertEqual(k(ann(500e8, [-30e8, -40e8, 5e8], [50e8, 60e8, 100e8]), "KOSPI"), set())        # 법차손 요건은 코스닥만
         self.assertEqual(k(ann(500e8, [1e8, 1e8, 1e8], [5e8] * 3)), {"자기자본 10억 미만"})
+        # 재무 체력(3년): 좋음 / 보통 / 약함 / 금융업 형식
+        def acc3(op, ni, liab, eq, ca=100.0, cl=50.0):
+            c3 = ("thstrm_amount", "frmtrm_amount", "bfefrmtrm_amount")
+            out = [{"fs_div": "CFS", "sj_div": "IS", "account_nm": "영업이익", **dict(zip(c3, map(str, op)))},
+                   {"fs_div": "CFS", "sj_div": "IS", "account_nm": "당기순이익", **dict(zip(c3, map(str, ni)))},
+                   {"fs_div": "CFS", "sj_div": "BS", "account_nm": "부채총계", "thstrm_amount": str(liab)},
+                   {"fs_div": "CFS", "sj_div": "BS", "account_nm": "자본총계", "thstrm_amount": str(eq)}]
+            if ca is not None:
+                out += [{"fs_div": "CFS", "sj_div": "BS", "account_nm": "유동자산", "thstrm_amount": str(ca)},
+                        {"fs_div": "CFS", "sj_div": "BS", "account_nm": "유동부채", "thstrm_amount": str(cl)}]
+            return out
+        g = lambda *a, **kw: risk.vitality(acc3(*a, **kw), 2025)
+        v = g([10, 5, 3], [5, 3, -1], 150, 100)
+        self.assertEqual((v["grade"], v["op_pos"], v["ni_pos"], round(v["debt"], 2), v["cur"]), ("좋음", 3, 2, 1.5, 2.0))
+        self.assertEqual(g([10, -5, 3], [5, 3, 1], 150, 100)["grade"], "보통")          # 영업흑자 2/3
+        self.assertEqual(g([10, 5, 3], [5, 3, 1], 500, 100)["grade"], "약함")           # 부채비율 500%
+        self.assertEqual(g([-10, -5, 3], [5, 3, 1], 50, 100)["grade"], "약함")          # 영업흑자 1/3
+        self.assertEqual(g([10, 5, 3], [5, 3, 1], 1500, 100, ca=None)["grade"], "좋음")  # 금융업 형식: 부채비율 판정 안 함
 
     def test_cross_check_obs_do_not_break_selection(self):
         """WiseReport 교차검증 관측값(보고연도 없음)이 있어도 DART 원본 재해석이 깨지지 않아야 한다(실제 발생한 오류)."""
