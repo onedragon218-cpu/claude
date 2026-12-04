@@ -1,25 +1,32 @@
 """상장 유지 위험 점검(종목 찾기용). 근거는 DART에 올라온 거래소 공시와 DART 주요계정뿐이다.
 
-제외(EXCLUDE) — 최근 12개월 거래소 공시 기준, 이후 해제 공시가 있으면 풀린 것으로 본다
-  관리종목          '관리종목지정'(해제 공시가 뒤에 없을 때)
-  투자주의환기종목   '투자주의환기종목지정'(해제 공시가 뒤에 없을 때)
-  상장폐지·실질심사 '상장폐지', '상장적격성 실질심사', '기업심사위원회'(뒤에 '상장유지'가 없을 때)
-  거래정지          가장 최근의 '매매거래정지' 관련 공시가 해제가 아닐 때
-  감사의견 비적정    공시 제목에 감사의견 '거절'·'부적정'·'한정'
-  회생·파산         '회생절차', '파산'
-  자본잠식 50% 이상  (자본금 − 자본총계) ÷ 자본금 ≥ 50% 또는 자본총계 ≤ 0 (최근 보고서, 연결 우선·없으면 별도)
-                    한국거래소 상장규정의 관리종목 기준(자본잠식률 50% 이상)을 따른 것
-주의(CAUTION) — 목록에 남기되 표시
-  관리종목 지정 우려 '관리종목지정우려'
-  부분 자본잠식      자본잠식률 0% 초과 50% 미만
+(2026-12-04 사용자 지시) 체크를 막지 않고 사용자가 보고 판단한다. 단계는 위험 · 주의 · 정상(참고 표시 가능).
+위험(DANGER) — 실제 퇴출 절차가 진행 중이거나 재무 요건을 이미 충족
+  관리종목 · 상장폐지·실질심사 · 감사의견 비적정 · 회생·파산(최근 12개월 거래소 공시, 해제·상장유지 공시가 뒤에 있으면 풀림)
+  자본잠식 50% 이상(최근 보고서) · 자기자본 10억 미만(코스닥, 직전 사업연도)
+  매출액 기준 미달(직전 사업연도: 코스닥 30억 · 유가증권 50억 미만)
+  법인세비용차감전계속사업손실(법차손) 요건(코스닥): 최근 3년 중 2년 법차손 > 자기자본 50% 이면서 10억 이상 + 직전 연도도 법차손
+주의(CAUTION) — 근접 또는 지정 우려
+  관리종목 지정 우려 · 투자주의환기종목 · 거래정지(시장 경보 외 사유) · 부분 자본잠식
+  매출액 기준 근접(기준의 2배 미만) · 법차손 근접(직전 연도 1년만 요건 해당)
+참고(INFO) — 단계에 반영하지 않고 이름만 표시
+  시장 경보(투자경고·투자위험·단기과열 지정, 그에 따른 매매거래정지): 주가 변동성 때문이지 재무 문제가 아님
+영업손실 연속 요건(코스닥 4년 관리종목)은 2022년 규정 개정으로 삭제되어 쓰지 않는다. 시가총액 요건은 주가가 필요해 점검하지 않는다.
+기술특례 상장사는 매출액·법차손 요건이 일정 기간 면제될 수 있다(앱은 구분하지 않으므로 화면에 적는다).
 """
 import datetime as dt
 import re
 
 from .collectors import dart
 
-EXCLUDE = ["관리종목", "투자주의환기종목", "상장폐지·실질심사", "거래정지", "감사의견 비적정", "회생·파산", "자본잠식 50% 이상"]
-CAUTION = ["관리종목 지정 우려", "부분 자본잠식"]
+RISK_VER = 2
+DANGER = ["관리종목", "상장폐지·실질심사", "감사의견 비적정", "회생·파산", "자본잠식 50% 이상", "자기자본 10억 미만",
+          "매출액 기준 미달", "법차손 요건"]
+CAUTION = ["관리종목 지정 우려", "투자주의환기종목", "거래정지", "부분 자본잠식", "매출액 기준 근접", "법차손 근접"]
+INFO = ["시장 경보"]
+EXCLUDE = DANGER          # 예전 이름(호환)
+WARN_RX = re.compile(r"(투자경고|투자위험|단기과열|시장경보)")
+REV_MIN = {"KOSDAQ": 30e8, "KOSPI": 50e8}
 
 
 def _n(s):
@@ -47,7 +54,9 @@ def from_disclosures(items, today=None):
             state["감사의견 비적정"] = None
         elif "상장폐지" in nm or "상장적격성실질심사" in nm or "기업심사위원회" in nm:
             state["상장폐지·실질심사"] = (raw, date, no)
-        if "매매거래정지" in nm or "거래재개" in nm:
+        if WARN_RX.search(nm) and "해제" not in nm:
+            state["시장 경보"] = (raw, date, no)            # 변동성 경보(그에 따른 1일 정지 포함) — 참고만
+        elif "매매거래정지" in nm or "거래재개" in nm:
             state["거래정지"] = None if ("해제" in nm or "거래재개" in nm) else (raw, date, no)
         if re.search(r"(감사의견|의견).*(거절|부적정|한정)|의견거절", nm) and "해제" not in nm:
             state["감사의견 비적정"] = (raw, date, no)
@@ -74,7 +83,57 @@ def from_accounts(items):
     return None
 
 
-def assess(corp, today=None):
+def _mk(market):
+    m = (market or "").upper()
+    return "KOSDAQ" if "KOSDAQ" in m or "코스닥" in m else ("KOSPI" if "KOSPI" in m or "유가" in m else None)
+
+
+def from_annual(items, market=None, year=None):
+    """직전 사업보고서 주요계정(당기·전기·전전기 열) → 재무 요건 flags. 연결이 있으면 연결, 없으면 별도."""
+    mk = _mk(market)
+    for fs in ("CFS", "OFS"):
+        rows = [it for it in items if it.get("fs_div") == fs]
+        if not rows:
+            continue
+        def get(rx, sj, col):
+            for it in rows:
+                if it.get("sj_div") == sj and re.search(rx, _n(it.get("account_nm"))):
+                    v = dart._num(it.get(col))
+                    if v is not None:
+                        return v
+            return None
+        cols = ("thstrm_amount", "frmtrm_amount", "bfefrmtrm_amount")
+        rev = get(r"^(매출액|수익\(매출액\)|영업수익|매출)$", "IS", cols[0])
+        eqs = [get(r"^자본총계$", "BS", c) for c in cols]
+        pti = [get(r"^법인세(비용)?차감전", "IS", c) for c in cols]
+        basis = f"{year or ''} 사업보고서({'연결' if fs == 'CFS' else '별도'})".strip()
+        flags = []
+        thr = REV_MIN.get(mk)
+        if rev is not None and thr:
+            if rev < thr:
+                flags.append(("매출액 기준 미달", f"{basis} 매출액 {rev / 1e8:,.1f}억 < {mk} 기준 {thr / 1e8:.0f}억(기술특례 상장사는 면제 기간이 있을 수 있음)"))
+            elif rev < 2 * thr:
+                flags.append(("매출액 기준 근접", f"{basis} 매출액 {rev / 1e8:,.1f}억(기준 {thr / 1e8:.0f}억의 2배 미만)"))
+        if mk == "KOSDAQ":
+            if eqs[0] is not None and 0 < eqs[0] < 10e8:
+                flags.append(("자기자본 10억 미만", f"{basis} 자본총계 {eqs[0] / 1e8:,.1f}억"))
+            hit = [p is not None and e is not None and p < 0 and -p > 0.5 * e and -p >= 10e8 for p, e in zip(pti, eqs)]
+            if pti[0] is not None and pti[0] < 0:
+                yrs = "·".join(str((year or 0) - i) if year else ["당기", "전기", "전전기"][i] for i, h in enumerate(hit) if h)
+                if sum(hit) >= 2:
+                    flags.append(("법차손 요건", f"{basis} 최근 3년 중 {sum(hit)}년({yrs}) 법차손이 자기자본 50% 초과·10억 이상, 직전 연도도 법차손(기술특례 면제 가능)"))
+                elif hit[0]:
+                    flags.append(("법차손 근접", f"{basis} 직전 연도 법차손 {-pti[0] / 1e8:,.1f}억 > 자기자본 50%(3년 중 2년이면 관리종목 요건)"))
+        return flags
+    return []
+
+
+def level_of(flags):
+    types = {f["type"] for f in flags}
+    return "위험" if types & set(DANGER) else ("주의" if types & set(CAUTION) else "정상")
+
+
+def assess(corp, today=None, market=None):
     """DART 거래소 공시(최근 12개월) + 최근 보고서 주요계정으로 위험을 판정한다. DART 키 필요."""
     today = today or dt.date.today()
     flags = []
@@ -98,5 +157,13 @@ def assess(corp, today=None):
         elif imp["ratio"] > 0:
             flags.append({"type": "부분 자본잠식", "detail": f"{imp['period']}({imp['basis']}) 자본잠식률 {imp['ratio']:.0%}",
                           "date": None, "rcept_no": None})
-    level = "제외" if any(f["type"] in EXCLUDE for f in flags) else ("주의" if flags else "정상")
-    return {"checked": True, "level": level, "flags": flags, "impairment": imp, "checked_at": today.isoformat()}
+    # 재무 요건(직전 사업보고서: 매출액·자기자본·법차손 3년)
+    ay = today.year - 1
+    ann = dart.fetch_main_accounts(corp, ay, "11011")
+    if not ann.get("list"):                    # 사업보고서 제출 전(1~3월)이면 그 전해
+        ay -= 1
+        ann = dart.fetch_main_accounts(corp, ay, "11011")
+    for k, detail in from_annual(ann.get("list") or [], market, ay):
+        flags.append({"type": k, "detail": detail, "date": None, "rcept_no": None})
+    return {"checked": True, "level": level_of(flags), "flags": flags, "impairment": imp, "checked_at": today.isoformat(),
+            "ver": RISK_VER}

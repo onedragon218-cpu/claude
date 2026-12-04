@@ -240,6 +240,27 @@ class T(unittest.TestCase):
         acc2 = [{"fs_div": "OFS", "sj_div": "BS", "account_nm": "자본금", "thstrm_amount": "100"},
                 {"fs_div": "OFS", "sj_div": "BS", "account_nm": "자본총계", "thstrm_amount": "40"}]
         self.assertAlmostEqual(risk.from_accounts(acc2)[0], 0.6)
+        # 2026-12-04: 변동성 경보는 '참고'(단계 반영 안 함), 재무 요건 추가, 체크 막지 않음
+        warn = [{"report_nm": "투자위험종목지정(주가 급등)", "rcept_dt": "20261101", "rcept_no": "1"},
+                {"report_nm": "주권매매거래정지(투자위험종목 지정)", "rcept_dt": "20261102", "rcept_no": "2"}]
+        fl = [{"type": k} for k, *_ in risk.from_disclosures(warn)]
+        self.assertEqual({f["type"] for f in fl}, {"시장 경보"})
+        self.assertEqual(risk.level_of(fl), "정상")
+        self.assertEqual(risk.level_of([{"type": "거래정지"}]), "주의")
+        self.assertEqual(risk.level_of([{"type": "관리종목"}, {"type": "시장 경보"}]), "위험")
+        def ann(rev, pti, eq):
+            out = [{"fs_div": "CFS", "sj_div": "IS", "account_nm": "매출액", "thstrm_amount": str(rev)}]
+            out.append({"fs_div": "CFS", "sj_div": "IS", "account_nm": "법인세차감전 순이익", **dict(zip(("thstrm_amount", "frmtrm_amount", "bfefrmtrm_amount"), map(str, pti)))})
+            out.append({"fs_div": "CFS", "sj_div": "BS", "account_nm": "자본총계", **dict(zip(("thstrm_amount", "frmtrm_amount", "bfefrmtrm_amount"), map(str, eq)))})
+            return out
+        k = lambda items, m="KOSDAQ": {t for t, _ in risk.from_annual(items, m, 2025)}
+        self.assertEqual(k(ann(20e8, [1e8, 1e8, 1e8], [100e8] * 3)), {"매출액 기준 미달"})               # 30억 미만
+        self.assertEqual(k(ann(50e8, [1e8, 1e8, 1e8], [100e8] * 3)), {"매출액 기준 근접"})               # 60억 미만
+        self.assertEqual(k(ann(40e8, [1e8, 1e8, 1e8], [100e8] * 3), "KOSPI"), {"매출액 기준 미달"})       # 유가 50억 미만
+        self.assertEqual(k(ann(500e8, [-30e8, -40e8, 5e8], [50e8, 60e8, 100e8])), {"법차손 요건"})       # 2년 > 자본 50%·10억 + 직전 손실
+        self.assertEqual(k(ann(500e8, [-30e8, 5e8, 5e8], [50e8, 60e8, 100e8])), {"법차손 근접"})
+        self.assertEqual(k(ann(500e8, [-30e8, -40e8, 5e8], [50e8, 60e8, 100e8]), "KOSPI"), set())        # 법차손 요건은 코스닥만
+        self.assertEqual(k(ann(500e8, [1e8, 1e8, 1e8], [5e8] * 3)), {"자기자본 10억 미만"})
 
     def test_cross_check_obs_do_not_break_selection(self):
         """WiseReport 교차검증 관측값(보고연도 없음)이 있어도 DART 원본 재해석이 깨지지 않아야 한다(실제 발생한 오류)."""

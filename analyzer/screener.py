@@ -13,6 +13,8 @@
    있는 종목만 기업개요를 한 번 더 읽어 시장·업종·추정기관 수·목표주가를 붙인다.
 3-1) 컨센서스가 있는 종목은 DART로 상장 유지 위험을 점검한다(risk.py: 관리종목·투자주의환기·상장폐지·실질심사·
    거래정지·감사의견 비적정·회생·파산·자본잠식 50% 이상은 '제외', 관리종목 지정 우려·부분 자본잠식은 '주의').
+   2026-12-04: '제외'를 없애고 위험·주의·정상(참고)으로 표시만 한다(체크는 막지 않음). 재무 요건(매출액·자기자본·법차손) 추가,
+   투자경고·투자위험·단기과열 같은 변동성 경보는 '참고'. 기준이 바뀌면(risk.RISK_VER) 다음 확인 때 위험 점검만 다시 한다.
 4) 결과는 data/consensus_scan.json 에 저장. 7일 안에 확인한 종목은 다시 묻지 않는다(중간에 끊겨도 이어서 진행).
 5) (2026-12-02) 앱 DB 기준인 '올해~내후년 3개 연도 추정이 모두 있음'(full3)을 종목마다 판정하고 직전 상태와 비교 →
    '새로 생김'(직전엔 미달, 이번에 충족, DB에 없음)·'3개 연도 충족인데 DB에 없음'·'사라짐'(DB에 있는데 빠짐, 참고만).
@@ -108,6 +110,21 @@ def _fresh(item):
         return False
 
 
+def _risk_stale(v):
+    from . import risk
+    rk = v.get("risk") or {}
+    return not rk.get("checked") or rk.get("ver") != risk.RISK_VER
+
+
+def _risk_view(v):
+    """화면용 위험 단계. 예전 기준으로 점검한 결과는 '다시 점검 필요'(미확인)로 보여 준다."""
+    from . import risk
+    rk = v.get("risk") or {"level": "미확인"}
+    if rk.get("checked") and rk.get("ver") != risk.RISK_VER:
+        return dict(rk, level="미확인", note="점검 기준이 바뀜 — [컨센서스 확인]을 누르면 위험 점검만 다시 합니다")
+    return rk
+
+
 def run(full=False):
     """백그라운드 작업 본체. full=True면 7일 안에 확인한 종목도 다시 확인."""
     data = load()
@@ -120,7 +137,7 @@ def run(full=False):
         markets = {c: m for c, _, m in cands}
         key = dart.has_key()
         todo = [(c, n) for c, n, _ in cands if full or not _fresh(data["checked"].get(c, {}))
-                or (key and data["checked"][c].get("has") and not (data["checked"][c].get("risk") or {}).get("checked"))]
+                or (key and data["checked"][c].get("has") and _risk_stale(data["checked"][c]))]
         lim = int(os.environ.get("ANALYZER_SCAN_LIMIT", "0") or 0)   # 시험용: 앞의 N종목만
         if lim:
             keep = {"213500", "253450", "086900", "005930", "0126Z0", "060310", "035720"}
@@ -150,7 +167,7 @@ def run(full=False):
                 from . import risk
                 if key:
                     try:
-                        item["risk"] = risk.assess(dart.corp_code(code)["corp_code"])
+                        item["risk"] = risk.assess(dart.corp_code(code)["corp_code"], market=markets.get(code))
                     except Exception as e:   # DART 응답 문제는 '미확인'으로 남김(제외하지 않음)
                         item["risk"] = {"checked": False, "level": "미확인", "note": str(e)[:120]}
                 else:
@@ -239,7 +256,7 @@ def results(conn=None):
     for code, v in data.get("checked", {}).items():
         if not v.get("has"):
             continue
-        rk = v.get("risk") or {"level": "미확인"}
+        rk = _risk_view(v)
         rows.append(dict(risk_level=rk.get("level", "미확인"), risk_flags=rk.get("flags", []), risk_note=rk.get("note"),
                          impairment=rk.get("impairment"),
                          code=code, name=v.get("name"), market=v.get("market"), wics=v.get("wics"),
@@ -255,7 +272,8 @@ def results(conn=None):
         names = {r[0]: r[1] for r in conn.execute("SELECT stock_code, name FROM companies")}
     pick = lambda c, v: dict(code=c, name=v.get("name"), market=v.get("market"), wics=v.get("wics"), n_estimates=v.get("n_estimates"),
                              years=v.get("years"), became_full=v.get("became_full"), full_since=v.get("full_since"), checked_at=v.get("checked_at"),
-                             risk_level=(v.get("risk") or {}).get("level", "미확인"), op_income=v.get("op_income"),
+                             risk_level=_risk_view(v).get("level", "미확인"), risk_flags=_risk_view(v).get("flags", []),
+                             risk_note=_risk_view(v).get("note"), op_income=v.get("op_income"),
                              strong=(v.get("n_estimates") or 0) >= 2)
     full_not_db = [pick(c, v) for c, v in checked.items() if v.get("full3") and c not in in_db]
     new_full = [x for x in full_not_db if x["became_full"]]
@@ -270,5 +288,5 @@ def results(conn=None):
         "excluded": {k: len(v) for k, v in data.get("excluded", {}).items()},
         "checked": len(checked), "with_consensus": len(rows),
         "errors": sum(1 for v in checked.values() if v.get("error")),
-        "risk": {lv: sum(1 for r in rows if r["risk_level"] == lv) for lv in ("제외", "주의", "정상", "미확인")},
+        "risk": {lv: sum(1 for r in rows if r["risk_level"] == lv) for lv in ("위험", "주의", "정상", "미확인")},
         "finished_at": data.get("finished_at")}}
