@@ -121,7 +121,8 @@ def _risk_view(v):
     from . import risk
     rk = v.get("risk") or {"level": "미확인"}
     if rk.get("checked") and rk.get("ver") != risk.RISK_VER:
-        return dict(rk, level="미확인", note="점검 기준이 바뀜 — [컨센서스 확인]을 누르면 위험 점검만 다시 합니다")
+        return {"checked": False, "level": "다시 점검 필요", "flags": [],          # 예전 기준 근거는 숨김(헷갈림)
+                "note": "점검 기준이 바뀜 — I탭 위 [컨센서스 확인]을 체크 없이 누르면 위험 점검만 다시 합니다"}
     return rk
 
 
@@ -288,5 +289,5 @@ def results(conn=None):
         "excluded": {k: len(v) for k, v in data.get("excluded", {}).items()},
         "checked": len(checked), "with_consensus": len(rows),
         "errors": sum(1 for v in checked.values() if v.get("error")),
-        "risk": {lv: sum(1 for r in rows if r["risk_level"] == lv) for lv in ("위험", "주의", "정상", "미확인")},
+        "risk": {lv: sum(1 for r in rows if r["risk_level"] == lv) for lv in ("위험", "주의", "정상", "미확인", "다시 점검 필요")},
         "finished_at": data.get("finished_at")}}

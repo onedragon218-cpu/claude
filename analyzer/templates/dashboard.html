@@ -1480,7 +1480,7 @@ function renderScreen(){
   const exTxt = Object.entries(ex).map(([k,v])=>`${k} ${v}`).join(' · ');
   $('#stiles').innerHTML = [['전체 상장 종목', sm.total_listed||'–'],['제외', Object.values(ex).reduce((a,b)=>a+b,0)||'–'],['확인한 종목', sm.checked||'–'],['컨센서스 있음', sm.with_consensus||'–'],['마지막 완료', sm.finished_at||'아직 없음']]
     .map(([k,v])=>`<div class="tile"><div class="k">${k}</div><div class="v" style="${typeof v==='string'&&v.length>6?'font-size:15px':''}">${v}</div></div>`).join('') +
-    (sm.risk ? `<div class="muted" style="grid-column:1/-1">상장 유지 위험(컨센서스 있는 종목 기준): 위험 ${sm.risk['위험']||0} · 주의 ${sm.risk['주의']||0} · 정상 ${sm.risk['정상']||0} · 미확인 ${sm.risk['미확인']||0}${sm.risk['미확인']?' (DART 키가 있어야 점검)':''}</div>` : '') +
+    (sm.risk ? `<div class="muted" style="grid-column:1/-1">상장 유지 위험(컨센서스 있는 종목 기준): 위험 ${sm.risk['위험']||0} · 주의 ${sm.risk['주의']||0} · 정상 ${sm.risk['정상']||0} · 미확인 ${sm.risk['미확인']||0}${sm.risk['미확인']?' (DART 키가 있어야 점검)':''}${sm.risk['다시 점검 필요']?` · 다시 점검 필요 ${sm.risk['다시 점검 필요']} (위의 [컨센서스 확인]을 체크 없이 누르면 위험 점검만 다시 함)`:''}</div>` : '') +
     (exTxt ? `<div class="muted" style="grid-column:1/-1">제외 내역: ${esc(exTxt)} · 목록 출처: ${esc(sm.source||'–')}${sm.errors?` · 확인 실패 ${sm.errors}종목(다음 갱신 때 다시 확인)`:''}</div>` : '');
   const rows = sRows();
   $('#scount').textContent = `${rows.length}종목 표시 (컨센서스 있는 ${(SCREEN.rows||[]).length}종목 중) · 열 제목을 누르면 정렬 · 체크 ${sChecked.size}종목`;
@@ -1519,7 +1519,7 @@ async function pollScan(withResults){
     if (j.results) { SCREEN = j.results; renderScreen(); if (typeof renderSNew === 'function') renderSNew(); }
     $('#sstatus').innerHTML = b.running ? `<div class="warnbox" style="border-left-color:var(--accent)">${esc(b.phase||'')} … ${b.done} / ${b.total} · 컨센서스 있음 ${b.found} ${b.current?'· 지금: '+esc(b.current):''}</div>`
       : (b.error ? `<div class="warnbox" style="border-left-color:var(--bad);background:var(--bad-bg)">실패: ${esc(b.error)}</div>` : (b.finished_at ? `<div class="muted">마지막 작업 ${esc(b.finished_at)} 완료</div>` : ''));
-    $('#sstart').disabled = !!b.running; $('#sstart').textContent = b.running ? '확인 중…' : '목록 만들기·갱신';
+    $('#sstart').disabled = !!b.running; $('#sstart').textContent = b.running ? '확인 중…' : '컨센서스 확인';
     if (b.running) setTimeout(()=>pollScan(Math.random()<0.15), 2000); else if (b.finished_at && !withResults) pollScan(true);
   } catch(e){ $('#sstatus').textContent = '진행 상황을 읽지 못했습니다: ' + e.message; }
 }
@@ -1580,7 +1580,7 @@ const SNEW = new Set();
 function riskTip(r){ return (r.risk_flags||[]).map(f=>f.type+': '+f.detail+(f.date?' ('+f.date+')':'')).join('\n') || r.risk_note || ''; }
 function riskCell(r){
   const RISK_INFO = ['시장 경보'], fl = r.risk_flags||[], main = fl.filter(f=>!RISK_INFO.includes(f.type)).map(f=>f.type), info = fl.filter(f=>RISK_INFO.includes(f.type)).map(f=>f.type);
-  const lv = r.risk_level==='위험' ? '<span class="badge b-ERROR">위험</span>' : r.risk_level==='주의' ? '<span class="badge b-WARN">주의</span>' : r.risk_level==='정상' ? '<span class="muted">정상</span>' : `<span class="muted" title="${esc(r.risk_note||'')}">미확인</span>`;
+  const lv = r.risk_level==='위험' ? '<span class="badge b-ERROR">위험</span>' : r.risk_level==='주의' ? '<span class="badge b-WARN">주의</span>' : r.risk_level==='정상' ? '<span class="muted">정상</span>' : r.risk_level==='다시 점검 필요' ? `<span class="badge b-INFO" title="${esc(r.risk_note||'')}">다시 점검 필요</span>` : `<span class="muted" title="${esc(r.risk_note||'')}">미확인</span>`;
   return `<span title="${esc(riskTip(r))}">${lv} <span class="muted" style="font-size:12px">${esc(main.join(', '))}</span>${info.length?` <span class="badge b-INFO" style="font-size:11px">참고: ${esc(info.join(', '))}</span>`:''}</span>`;
 }
 function renderSNew(){ const S = SCREEN || {}; const ty = S.target_years || [];
