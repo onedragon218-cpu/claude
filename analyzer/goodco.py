@@ -521,3 +521,27 @@ def shape(conn, code, P):
     return {"rows": rows, "partial": partial, "cons": cons, "memo": memo, "quarters": q,
             "quarters_note": None if len(q) >= 4 else "분기 자료 미수집 — 최근 3년 1분기·반기·3분기 보고서 수집 필요",
             "factor": "공통 규칙(×0.83, 급하향 ×0.73)", "cons_asof": D.cons_asof(), "disclaimer": DISCLAIMER}
+
+
+def good_all(conn, P):
+    """M탭 [전체 회사] 보기(2026-12-05): DB의 모든 회사에 good6를 그대로 적용한 목록. 점수 = ✓ 개수(⑥ 사람이 적은 판정 포함, 7점 만점).
+    새로 수집하지 않음(DB·저장된 원본만)."""
+    from .crev import industry_of
+    rows = []
+    for r in conn.execute("SELECT stock_code, name, induty_code FROM companies ORDER BY name").fetchall():
+        code = r["stock_code"]
+        try:
+            g = good6(conn, code, P)
+        except Exception as e:        # noqa: BLE001 — 한 회사 실패가 목록 전체를 막지 않게
+            rows.append({"code": code, "name": r["name"], "error": f"{type(e).__name__}: {e}"[:120]})
+            continue
+        marks = {k: (g["rows"].get(k) or {}).get("mark", "") for k in SCORED}
+        texts = {k: (g["rows"].get(k) or {}).get("text", "") for k in SCORED}
+        ind, _ = industry_of(conn, code, r["induty_code"])
+        rows.append({"code": code, "name": r["name"], "industry": ind, "score": g.get("score", 0), "n": g.get("n_conditions", len(SCORED)),
+                     "marks": marks, "texts": texts, "rel": (g["rows"].get("rel") or {}).get("mark", ""),
+                     "skipped": all(m.startswith("—") for k, m in marks.items() if k != "five"),
+                     "cons": [k for k, m in marks.items() if m.startswith("✓(컨센")],
+                     "five_text": ((g.get("manual") or {}).get("five") or ["", ""])[1]})
+    rows.sort(key=lambda x: (-(x.get("score") or 0), x.get("name") or ""))
+    return {"rows": rows, "names": NAMES, "keys": list(SCORED), "n": len(SCORED)}

@@ -148,6 +148,7 @@ def payload(conn, code, base_year=None, last_run=None):
         "ctrend": TM.run("K탭 컨센서스 추이", lambda: consensus_trend(conn, code, P)),
         "crev": G("K탭 전체 회사·업종 컨센서스 방향", lambda: _safe(lambda: __import__("analyzer.crev", fromlist=["compute"]).compute(conn, P))),
         "good6": TM.run("M탭 좋은 기업", lambda: _safe(lambda: __import__("analyzer.goodco", fromlist=["good6"]).good6(conn, code, P))),
+        "good_all": G("M탭 전체 회사 7조건", lambda: _safe(lambda: __import__("analyzer.goodco", fromlist=["good_all"]).good_all(conn, P))),
         "shape": TM.run("N탭 숫자 모양", lambda: _safe(lambda: __import__("analyzer.goodco", fromlist=["shape"]).shape(conn, code, P))),
         "fairper": TM.run("Q탭", lambda: _safe(lambda: __import__("analyzer.fairper", fromlist=["payload"]).payload(conn, code, P, fp_rows))),
         "peerrank": G("업종 안 순위(전체)", lambda: _safe(lambda: __import__("analyzer.peerrank", fromlist=["compute"]).compute(conn, P))),

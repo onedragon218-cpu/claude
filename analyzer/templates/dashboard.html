@@ -439,6 +439,22 @@ code{background:var(--surface-2);padding:1px 5px;border-radius:4px;font-size:12.
 </section>
 
 <section id="M">
+  <div class="subtabs" id="m-view" role="tablist" style="margin-bottom:8px"><button data-v="one" class="on">이 회사</button><button data-v="all">전체 회사</button></div>
+  <div id="m-all" style="display:none">
+    <div class="card">
+      <p class="muted" style="margin:0 0 8px">리서치 참고자료이며 투자자문이 아님 · 주가 예측이 아님</p>
+      <h2 style="margin:0 0 4px">좋은 기업 7조건 — 전체 회사</h2>
+      <p class="muted" id="ma-note" style="margin:4px 0"></p>
+      <div class="row" style="gap:10px;margin:6px 0;flex-wrap:wrap;align-items:flex-end">
+        <label>점수 <select id="ma-min"><option value="0">전체</option><option value="7">7점</option><option value="6">6점 이상</option><option value="5">5점 이상</option><option value="4">4점 이상</option><option value="3">3점 이상</option></select></label>
+        <label>검색 <input id="ma-q" placeholder="회사·업종" style="width:160px"></label>
+        <label style="flex-direction:row;align-items:center;gap:6px"><input type="checkbox" id="ma-skip" checked> 판정 안 한 회사(금융사 등) 숨기기</label>
+        <label style="flex-direction:row;align-items:center;gap:6px"><input type="checkbox" id="ma-nocons"> ✓(컨센 기준) 빼고 세기</label>
+      </div>
+      <div id="ma-legend" class="muted" style="font-size:12px;margin:4px 0 6px"></div>
+      <div class="tablewrap" style="max-height:640px;overflow:auto"><table id="ma-table"></table></div>
+    </div>
+  </div>
   <div class="card">
     <p class="muted" style="margin:0 0 8px">리서치 참고자료이며 투자자문이 아님 · 주가 예측이 아님</p>
     <div class="row" style="justify-content:space-between;align-items:flex-end">
@@ -1825,6 +1841,47 @@ $('#m-save').onclick = async () => {
     if (!r.ok) throw new Error((await r.json()).error || r.status); $('#m-msg').textContent = '저장했습니다. 새로 고치는 중…'; setTimeout(()=>location.reload(), 600);
   } catch(e){ $('#m-msg').textContent = '저장 실패: ' + e.message; }
 };
+
+// ---- M탭 전체 회사 보기 (goodco.good_all, 2026-12-05) ----
+const GA = D.good_all || {rows:[]};
+let MVIEW = uiGet('mview', 'one');
+function mSetView(v){ MVIEW = v; uiSet('mview', v);
+  document.querySelectorAll('#m-view button').forEach(b=>b.classList.toggle('on', b.dataset.v===v));
+  $('#m-all').style.display = v==='all' ? '' : 'none';
+  document.querySelectorAll('#M > .card').forEach(el=>el.style.display = v==='all' ? 'none' : '');
+  if (v==='all') renderMAll(); }
+document.querySelectorAll('#m-view button').forEach(b=>b.onclick=()=>mSetView(b.dataset.v));
+const MA_NUM = {one:'①', two:'②', three:'③', roa:'④', four:'⑤', five:'⑥', six:'⑦'};
+function maSym(m){ const c = String(m||'');
+  if (c.startsWith('✓(컨센')) return '<span style="color:var(--good);font-weight:700">✓</span><sup class="muted">컨</sup>';
+  if (c.startsWith('✓')) return '<span style="color:var(--good);font-weight:700">✓</span>';
+  if (c.startsWith('△')) return '<span style="color:var(--warn)">△</span>';
+  if (c.startsWith('✗')) return '<span>✗</span>';
+  if (c.startsWith('조사')) return '<span class="muted">조사</span>';
+  return '<span class="muted">–</span>'; }
+function renderMAll(){
+  if (GA.error){ $('#ma-table').innerHTML = `<tr><td class="l">계산하지 못했습니다: ${esc(GA.error)}</td></tr>`; return; }
+  const keys = GA.keys || ['one','two','three','roa','four','five','six'], N = GA.n || 7;
+  const mn = +$('#ma-min').value, q = ($('#ma-q').value||'').trim().toLowerCase(), hideSkip = $('#ma-skip').checked, noCons = $('#ma-nocons').checked;
+  const sc = r => noCons ? keys.filter(k=>String(r.marks[k]||'').startsWith('✓') && !String(r.marks[k]).startsWith('✓(컨센')).length : (r.score||0);
+  const all = (GA.rows||[]).filter(r=>!r.error);
+  const rows = all.filter(r=>(!hideSkip || !r.skipped) && sc(r) >= mn && (!q || (r.name+' '+(r.industry||'')+' '+r.code).toLowerCase().includes(q)))
+    .sort((a,b)=>sc(b)-sc(a) || String(a.name).localeCompare(String(b.name)));
+  const dist = [7,6,5,4,3].map(n=>`${n}점 ${all.filter(r=>!r.skipped && sc(r)===n).length}`).join(' · ');
+  const nFive = all.filter(r=>String(r.marks.five||'')!=='조사' && !String(r.marks.five||'').startsWith('—')).length;
+  $('#ma-note').innerHTML = `DB의 ${all.length}곳에 '이 회사' 보기와 같은 판정식을 그대로 적용(새 수집 없음). 점수 = ✓ 개수(✓(컨센 기준) 포함, ⑥ 사람이 적은 판정 포함) ${N}점 만점. 분포(판정한 회사): ${dist}. ⑥을 적어 둔 회사 ${nFive}곳 — 나머지는 '조사'라 점수에 들어가지 않음.` +
+    ((GA.rows||[]).some(r=>r.error) ? ` <b>계산 실패 ${(GA.rows||[]).filter(r=>r.error).length}곳</b>(${esc((GA.rows||[]).filter(r=>r.error).map(r=>r.name).join(', '))}).` : '');
+  $('#ma-legend').innerHTML = keys.map(k=>`${MA_NUM[k]} ${esc(String((GA.names||{})[k]||'').replace(/^[①-⑦]\s*/, ''))}`).join('<br>') + '<br>✓<sup>컨</sup> = 컨센서스 기준 충족(실적만으로는 아직) · 조사 = 사람이 아직 안 적음 · – = 판정 못 함(이유는 마우스를 올리면). 회사 이름을 누르면 그 회사의 \'이 회사\' 보기로 이동.';
+  $('#ma-table').innerHTML = `<tr><th class="l">회사</th><th class="l">업종</th><th>점수</th>${keys.map(k=>`<th title="${esc((GA.names||{})[k]||'')}">${MA_NUM[k]}</th>`).join('')}<th class="l">참고: ROE·ROA 관계</th></tr>` +
+    (rows.length ? rows.map(r=>`<tr><td class="l"><a href="${companyUrl(r.code)}" class="ma-go">${esc(r.name)}</a> <span class="muted">${esc(r.code)}</span></td><td class="l">${esc(r.industry||'')}</td>` +
+      `<td><b>${sc(r)}</b><span class="muted">/${N}</span></td>` +
+      keys.map(k=>`<td title="${esc((r.marks[k]||'') + (r.texts[k] ? ' — ' + r.texts[k] : '') + (k==='five' && r.five_text ? ' — ' + r.five_text : ''))}">${maSym(r.marks[k])}</td>`).join('') +
+      `<td class="l muted" style="font-size:12px">${esc(r.rel||'')}</td></tr>`).join('')
+    : `<tr><td colspan="${keys.length+4}" class="l">조건에 맞는 회사가 없습니다.</td></tr>`);
+  document.querySelectorAll('.ma-go').forEach(a=>a.onclick=()=>{ uiSet('sec','M'); uiSet('mview','one'); });
+}
+['#ma-min','#ma-q','#ma-skip','#ma-nocons'].forEach(id=>$(id).addEventListener('input', ()=>{ if (MVIEW==='all') renderMAll(); }));
+mSetView(MVIEW);
 
 // ---- 업종 안 위치(analyzer/peerrank.py) ----
 const PR = (D.peerrank && !D.peerrank.error) ? D.peerrank : null;

@@ -503,6 +503,12 @@ class T(unittest.TestCase):
         self.assertEqual(g["rows"]["five"]["mark"], "조사")        # ⑥(내부 five)은 코드가 채우지 않음
         self.assertIn("레버리지", g["rows"]["rel"]["text"])
         self.assertEqual(g["score"], sum(1 for k in goodco.SCORED if g["rows"][k]["mark"].startswith("✓")))
+        # M탭 전체 회사 보기: 같은 판정식 그대로, 점수순
+        ga = goodco.good_all(self.conn, config.periods(2026))
+        r = next(x for x in ga["rows"] if x["code"] == "213500")
+        self.assertEqual(r["score"], g["score"])
+        self.assertEqual(r["marks"], {k: g["rows"][k]["mark"] for k in goodco.SCORED})
+        self.assertEqual([x["score"] for x in ga["rows"]], sorted([x["score"] for x in ga["rows"]], reverse=True))
 
     def test_good6_rule_three(self):
         from analyzer import goodco
