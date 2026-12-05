@@ -2043,7 +2043,13 @@ function v5compute(p){
     imp.cons_roe = order.filter(y=>G(y).kind!=='실적' && y>last).slice(0,3).map(y=>({year:y, roe:out[y].roe ?? null, raw:G(y).roe_raw ?? null}));
     { const vals = imp.cons_roe.map(c=>c.roe).filter(v=>v!=null); imp.cons_med = v5med(vals); imp.cons_n = vals.length; }
     if (L.shares && L.eq>0 && ke!=null){ const pbr = price*L.shares/L.eq; imp.pbr = pbr; imp.roe_w1 = ke*pbr; }
-    imp.ev_med = out[last].ev_med; imp.ev_min = out[last].ev_min; imp.ev_n = out[last].ev_n;
+    imp.ev_med = out[last].ev_med; imp.ev_min = out[last].ev_min; imp.ev_n = out[last].ev_n; imp.ev_win = EY;
+    imp.ev_years = [];   // 마우스 설명용: 창 안 연도별 배수 또는 못 낸 이유
+    for (let t=last-EY+1; t<=last; t++){ const r = G(t);
+      if (!r || r.kind!=='실적'){ imp.ev_years.push({year:t, m:null, why:'DB에 그해 실적 없음'}); continue; }
+      if (evm[t]!=null){ imp.ev_years.push({year:t, m:evm[t]}); continue; }
+      const miss = [['연말 주가', r.px_raw], ['주식수', r.shares], ['순차입금', r.nd], ['영업이익', r.op], ['감가상각', r.da]].filter(a=>a[1]==null).map(a=>a[0]);
+      imp.ev_years.push({year:t, m:null, why: miss.length ? miss.join('·')+' 없음' : 'EBITDA 0 이하(적자)'}); }
     if (L.shares && L.nd!=null && L.op!=null && L.da!=null){ const eb = L.op + L.da; imp.ebitda = eb; imp.ev_now = eb<=0 ? null : (price*L.shares + L.nd + (L.nci||0))/eb;
       if (eb<=0) imp.ev_now_why = `${last}년 EBITDA 0 이하(적자)`; }
     else { const miss = [['주식수', L.shares], ['순차입금', L.nd!=null], ['영업이익', L.op!=null], ['감가상각', L.da!=null]].filter(a=>!a[1]).map(a=>a[0]);
@@ -2083,9 +2089,23 @@ function v5impHtml(m){
   const evc = (m.ev_now==null || m.ev_med==null) ? '' : m.ev_now <= m.ev_min ? chip('과거 최저 이하', 'b-OK') : m.ev_now < m.ev_med ? chip('과거 중앙보다 낮음', 'b-OK') : m.ev_now > m.ev_med ? chip('과거 중앙보다 높음', 'b-WARN') : chip('과거 중앙과 같음', 'b-INFO');
   t += row([
     cell('지금 EV/EBITDA', big(m.ev_now, x) + (m.ev_now==null && m.ev_now_why ? ` <span class="muted">(${esc(m.ev_now_why)})</span>` : '') + evc),
-    cell('과거 연말 배수 최저 · 중앙', m.ev_med==null ? big(null, x) + lack(m.ev_n, m.ev_min_n) : `<span style="font-size:20px;font-weight:700">${x(m.ev_min)} · ${x(m.ev_med)}</span> <span class="muted">(${m.ev_n}년)</span>`)]);
+    cell(`<span style="border-bottom:1px dotted;cursor:help" title="${esc(v5evTip(m, x))}">과거 연말 배수 최저 · 중앙 ⓘ</span>`, `<span style="cursor:help" title="${esc(v5evTip(m, x))}">` + (m.ev_med==null ? big(null, x) + lack(m.ev_n, m.ev_min_n) : `<span style="font-size:20px;font-weight:700">${x(m.ev_min)} · ${x(m.ev_med)}</span> <span class="muted">(${m.ev_n}년)</span>`) + '</span>')]);
   t += `<div class="muted" style="font-size:12px">영속 ROE = Ke × PBR(초과이익이 줄지 않는다고 볼 때 지금 주가를 설명하는 ROE). '낮게/높게 반영' = 차이 1%p 넘을 때. 컨센서스 ROE = 보정(×0.83) 순이익 ÷ 평균 자본(②와 같은 값, 마우스를 올리면 증권사 원래 값). 추정 증권사가 1곳뿐이면 1곳의 의견임.</div>`;
   return t;
+}
+function v5evTip(m, x){
+  const ys = m.ev_years || [], ok = ys.filter(e=>e.m!=null), L = [];
+  L.push('그해 연말 EV/EBITDA = (12월 말 시가총액 + 순차입금(리스 포함) + 비지배지분) ÷ (영업이익 + 감가상각)');
+  L.push('→ 회사를 통째로 살 때 값이 그해 현금성 이익(EBITDA)의 몇 배였는지.');
+  if (ys.length) L.push(`최근 ${m.ev_win}개 실적 연도(${ys[0].year}–${ys[ys.length-1].year}) 중 계산된 연도 ${ok.length}년. 최저 = 가장 낮았던 해, 중앙 = 크기순 가운데 값.`);
+  if (m.ev_med!=null){ const lo = ok.reduce((a,e)=>e.m<a.m?e:a, ok[0]);
+    L.push(`최저 ${x(m.ev_min)}(${lo.year}년) · 중앙 ${x(m.ev_med)}`);
+    if (m.ev_now!=null) L.push(`지금 ${x(m.ev_now)} → ` + (m.ev_now<=m.ev_min ? '과거 최저 이하' : m.ev_now<m.ev_med ? '과거 중앙보다 낮음' : m.ev_now>m.ev_med ? '과거 중앙보다 높음' : '과거 중앙과 같음'));
+  } else L.push(`${m.ev_min_n}년 미만이면 몇 해의 특이값에 흔들려 일부러 비워 둠.`);
+  if (ys.length){ L.push(''); L.push('연도별:'); ys.forEach(e=>L.push(`  ${e.year}  ${e.m!=null ? x(e.m) : '– ' + e.why}`)); }
+  L.push(''); L.push('주의: 이익이 정점인 해는 배수가 낮게 나옴(경기민감 업종). 낮은 배수가 곧 저평가는 아님.');
+  if (ys.some(e=>e.m==null)) L.push('빈칸의 자세한 이유: 아래 "빈칸 이유와 계산 재료" 표.');
+  return L.join('\n');
 }
 const NROE_TXT = () => `최근 ${(V5.nroe_years||[5])[0]}년`;
 function renderO(){
