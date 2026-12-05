@@ -514,6 +514,10 @@ code{background:var(--surface-2);padding:1px 5px;border-radius:4px;font-size:12.
       <label>건물·설비<input id="o-r-bldg" type="number" step="5" style="width:70px"></label>
       <button id="o-reset">기본값</button>
     </div>
+    <div class="row" style="gap:8px;align-items:center;margin:4px 0">
+      <div class="subtabs" id="o-scale" role="tablist" style="margin:0"><button data-v="auto" class="on">자동 맞춤</button><button data-v="all">전체 보기</button><button data-v="log">로그 눈금</button></div>
+      <span class="muted" id="o-scale-note" style="font-size:12px"></span>
+    </div>
     <div class="chartbox" style="height:380px"><canvas id="o-chart"></canvas></div>
     <h3>연도별 주당 가치(원) · 괄호 = 현재가 대비</h3>
     <div class="tablewrap"><table id="o-table"></table></div>
@@ -2047,6 +2051,11 @@ function v5compute(p){
   out.implied = imp;
   return out;
 }
+let OSCALE = uiGet('oscale', 'auto');
+const clipPlugin = {id:'clipMark', afterDatasetsDraw(chart){ const {ctx} = chart; ctx.save(); ctx.font = '600 11px sans-serif'; ctx.textAlign = 'center';
+  chart.data.datasets.forEach((d, i)=>{ if (!d._clip || !chart.isDatasetVisible(i)) return; const meta = chart.getDatasetMeta(i);
+    d._clip.forEach((c, j)=>{ if (!c) return; const pt = meta.data[j]; if (!pt) return; ctx.fillStyle = d.borderColor; ctx.fillText(fmt(d._raw[j],'원'), pt.x, pt.y + 18); }); });
+  ctx.restore(); }};
 const pricePlugin = {id:'priceLine', afterDatasetsDraw(chart, args, opts){ if (opts.price==null) return; const {ctx, chartArea:a, scales:{y}} = chart;
   const py = y.getPixelForValue(opts.price); if (py < a.top || py > a.bottom) return;
   ctx.save(); ctx.strokeStyle = css('--text-primary'); ctx.lineWidth = 1.5; ctx.beginPath(); ctx.moveTo(a.left, py); ctx.lineTo(a.right, py); ctx.stroke();
@@ -2097,11 +2106,31 @@ function renderO(){
     if (k==='rim') ds.push({label:'② RIM(ω=1, 참고)', data:years.map(y=>R[y].rim_w1==null?null:Math.max(0,R[y].rim_w1)), borderColor:rgba(col,0.45), backgroundColor:rgba(col,0.45), borderWidth:1.25, borderDash:[3,3], pointRadius:0, tension:0});
   });
   const o = baseOpts(); o.plugins.legend = {display:true, labels:{color:css('--text-secondary'), boxWidth:14}}; o.scales.y.ticks.callback = v => fmt(v,'원');
+  // 세로축 보기(2026-12-05): 자동 맞춤 = 튀는 값은 맨 위 ▲와 실제 값으로 / 전체 보기 / 로그 눈금(0원은 빈칸)
+  ds.forEach(d=>{ d._raw = d.data.slice(); });
+  const vals = ds.flatMap(d=>d.data).filter(v=>v!=null && v>0).sort((a,b)=>a-b);
+  let note = '';
+  if (OSCALE==='auto' && vals.length >= 5){
+    const p90 = vals[Math.min(vals.length-1, Math.floor(vals.length*0.9))];
+    let cap = Math.max(p90*1.2, price ? price*1.3 : 0);
+    if (vals[vals.length-1] > cap){
+      let n = 0;
+      ds.forEach(d=>{ d._clip = d.data.map(v=>v!=null && v>cap); d.data = d.data.map(v=>v!=null && v>cap ? cap : v); n += d._clip.filter(Boolean).length;
+        d.pointStyle = c => (d._clip||[])[c.dataIndex] ? 'triangle' : 'circle'; const pr = d.pointRadius ?? 3; d.pointRadius = c => (d._clip||[])[c.dataIndex] ? 6 : pr; });
+      o.scales.y.min = 0; o.scales.y.max = cap;
+      note = `세로축 위쪽을 ${fmt(cap,'원')}원에서 자름(전체 값 상위 10% 지점 × 1.2) — 넘는 값 ${n}개는 맨 위 ▲와 실제 값으로 표시. 실제 그래프는 [전체 보기].`;
+    }
+  } else if (OSCALE==='log'){
+    ds.forEach(d=>{ d.data = d.data.map(v=>v!=null && v>0 ? v : null); });
+    o.scales.y.type = 'logarithmic'; o.scales.y.min = undefined;
+    note = '로그 눈금: 10배마다 같은 간격. 0원(주주 몫 없음)은 찍을 수 없어 빈칸.';
+  }
+  $('#o-scale-note').textContent = note;
   o.plugins.estZone = {from: years.findIndex(y=>y>last) < 0 ? null : years.findIndex(y=>y>last), label:'전망(컨센서스 보정)'};
   o.plugins.priceLine = {price};
-  o.plugins.tooltip.callbacks = {label: c => c.parsed.y==null ? null : `${c.dataset.label}: ${fmt(c.parsed.y,'원')}원${price?` (현재가 대비 ${((c.parsed.y/price-1)*100).toFixed(0)}%)`:''}`};
+  o.plugins.tooltip.callbacks = {label: c => { const v = (c.dataset._raw||[])[c.dataIndex] ?? c.parsed.y; return v==null ? null : `${c.dataset.label}: ${fmt(v,'원')}원${price?` (현재가 대비 ${((v/price-1)*100).toFixed(0)}%)`:''}${(c.dataset._clip||[])[c.dataIndex]?' ▲ 축 위로 넘음':''}`; }};
   if (charts['o-chart']) charts['o-chart'].destroy();
-  charts['o-chart'] = new Chart($('#o-chart'), {type:'line', data:{labels:years.map(y=>y>last?`${y}E`:String(y)), datasets:ds}, options:o, plugins:[estZonePlugin, pricePlugin]});
+  charts['o-chart'] = new Chart($('#o-chart'), {type:'line', data:{labels:years.map(y=>y>last?`${y}E`:String(y)), datasets:ds}, options:o, plugins:[estZonePlugin, pricePlugin, clipPlugin]});
   const cell = (res, k) => { const v = res[k]; if (v==null) return `<td class="muted" title="${esc(res.why[k]||'')}">–</td>`;
     const z = res.zero.includes(k); const pc = price ? ` <span class="muted">(${v/price>=1?'+':''}${((v/price-1)*100).toFixed(0)}%)</span>` : '';
     return `<td>${fmt(v,'원')}${pc}${z?' <span class="badge b-WARN" title="계산값이 음수 → 0으로 표시">주주 몫 없음</span>':''}</td>`; };
@@ -2110,8 +2139,8 @@ function renderO(){
   const e = v => v==null ? '–' : fmt(v/1e8,'억원');
   const pc = v => v==null ? '–' : (v*100).toFixed(2)+'%';
   $('#o-why').innerHTML = '<tr><th class="l">연도</th><th>영업이익(억)</th><th>FCFF(억)</th><th>정상화 FCFF(억)</th><th>지배자본(억)</th><th>ROE</th><th>정상 ROE(중앙값)</th><th>3년 평균 ROE</th><th>EBITDA(억)</th><th>연말 EV/EBITDA</th><th>자기 배수 최저·중앙</th><th>Ke</th><th>WACC</th><th>순차입금(억)</th><th>리스(억)</th><th>비지배(억)</th><th>주식수</th><th class="l">빈칸 이유</th></tr>' +
-    years.map(y=>{ const r = V5.inputs[String(y)], x = R[y]; const ws = Object.entries(x.why).map(([k,v])=>`${O_METH.find(m=>m[0]===k)[1]}: ${v}`).join(' / ');
-      return `<tr><td class="l">${y>last?y+'E':y}</td><td>${e(r.op)}${r.f_op?` <span class="muted">(×${r.f_op})</span>`:''}</td><td>${e(x.fcff)}</td><td>${e(x.fcff_n)}${x.fcff_n_years!=null&&x.fcff_n!=null?` <span class="muted">(${x.fcff_n_years}년)</span>`:''}</td><td>${e(x.eq ?? r.eq)}</td><td>${pc(x.roe)}</td><td>${pc(x.nroe)}${x.nroe_n!=null&&x.nroe!=null?` <span class="muted">(${x.nroe_n}년)</span>`:''}</td><td>${pc(x.roe3)}</td><td>${e(x.ebitda)}</td><td>${x.ev_mult==null?'–':x.ev_mult.toFixed(1)+'배'}</td><td>${x.ev_med==null?'–':x.ev_min.toFixed(1)+' · '+x.ev_med.toFixed(1)+'배'}${x.ev_n?` <span class="muted">(${x.ev_n}년)</span>`:''}</td><td>${pc(x.ke)}</td><td>${pc(x.wacc)}</td><td>${e(r.nd)}</td><td>${r.lease==null?'미확인':e(r.lease)}</td><td>${e(r.nci)}</td><td>${r.shares==null?'–':Math.round(r.shares).toLocaleString('ko-KR')}</td><td class="l" style="white-space:normal;min-width:260px">${esc(ws)}</td></tr>`; }).join('');
+    years.map(y=>{ const r = V5.inputs[String(y)], x = R[y]; const ws = Object.entries(x.why).map(([k,v])=>`${O_METH.find(m=>m[0]===k)[1]}: ${v}`).concat(r.kind==='실적' && r.da==null ? [`EBITDA: ${r.da_note||'감가상각비 없음'}`] : []).join(' / ');
+      return `<tr><td class="l">${y>last?y+'E':y}</td><td>${e(r.op)}${r.f_op?` <span class="muted">(×${r.f_op})</span>`:''}</td><td>${e(x.fcff)}</td><td>${e(x.fcff_n)}${x.fcff_n_years!=null&&x.fcff_n!=null?` <span class="muted">(${x.fcff_n_years}년)</span>`:''}</td><td>${e(x.eq ?? r.eq)}</td><td>${pc(x.roe)}</td><td>${pc(x.nroe)}${x.nroe_n!=null&&x.nroe!=null?` <span class="muted">(${x.nroe_n}년)</span>`:''}</td><td>${pc(x.roe3)}</td><td${x.ebitda==null && r.da_note ? ` title="${esc(r.da_note)}"` : ''}>${e(x.ebitda)}</td><td>${x.ev_mult==null?'–':x.ev_mult.toFixed(1)+'배'}</td><td>${x.ev_med==null?'–':x.ev_min.toFixed(1)+' · '+x.ev_med.toFixed(1)+'배'}${x.ev_n?` <span class="muted">(${x.ev_n}년)</span>`:''}</td><td>${pc(x.ke)}</td><td>${pc(x.wacc)}</td><td>${e(r.nd)}</td><td>${r.lease==null?'미확인':e(r.lease)}</td><td>${e(r.nci)}</td><td>${r.shares==null?'–':Math.round(r.shares).toLocaleString('ko-KR')}</td><td class="l" style="white-space:normal;min-width:260px">${esc(ws)}</td></tr>`; }).join('');
   $('#o-rules').innerHTML = '계산식(앱 공통 기준, 화면 G와 같음) — ① FCFF = 영업현금흐름 + 영업 이자지급 × (1−t) − 설비투자(유형+무형)(운전자본 변동이 모두 반영된 현금흐름표 기준), 정상화 = 최근 5개년 평균(3년 이상), 전망 연도 FCFF = 보정 영업이익 × (1−t), 주당 = (정상화 FCFF × (1+g) ÷ (WACC − g) − 순차입금 − 비지배지분) ÷ 주식수. ' +
     '② RIM(ω 0.6) = [지배자본 + (ROE − Ke) × 지배자본 × ω ÷ (1 + Ke − ω)] ÷ 주식수(옅은 점선 = ω 1). 화면 G의 S-RIM은 ω 0.9·3년 가중 ROE로 이름이 다른 방법. ③ [Σ(장부가 × 회수율) − 부채총계 − 비지배지분] ÷ 주식수, 기타 자산 0%. ' +
     '④ [불황 영업이익 × (1−t) ÷ WACC − 순차입금 − 비지배지분] ÷ 주식수. ⑤ 부족분 = 3 × 이자 + 1·2·3년차 만기 − 3 × 정상화 FCFF(0 미만은 0), 주당 = ④ × 주식수 ÷ (주식수 + 부족분 ÷ 현재가). ' +
@@ -2120,6 +2149,8 @@ function renderO(){
     '역산 = 현재가 × 주식수 ÷ 마지막 실적 연도 지배자본 = PBR, 영속 ROE = Ke × PBR(초과이익이 줄지 않고 계속된다고 볼 때 현재가를 설명하는 ROE). ' +
     '공통 재료: 세율 t = 법정 한계세율(지방세 포함, 최근 5년 흑자 세전이익 중앙값 구간), 주식수 = 발행 − 자사주(없으면 지배순이익 ÷ EPS 역산, 미검증), 순차입금 = 차입 전부 + 리스 − 현금·단기금융, Ke = 국고채 10년 + β(1.0) × ERP(5%). 올해 열은 컨센서스 기준이라 화면 G의 올해(최근 12개월 실적)와 다를 수 있음.';
 }
+document.querySelectorAll('#o-scale button').forEach(b=>{ b.classList.toggle('on', b.dataset.v===OSCALE);
+  b.onclick = () => { OSCALE = b.dataset.v; uiSet('oscale', OSCALE); document.querySelectorAll('#o-scale button').forEach(x=>x.classList.toggle('on', x===b)); renderO(); }; });
 ['#o-ke','#o-wacc','#o-omega','#o-r-cash','#o-r-recv','#o-r-inv','#o-r-land','#o-r-bldg'].forEach(id=>$(id).addEventListener('input', renderO));
 $('#o-reset').onclick = () => { v5fillInputs(); renderO(); };
 v5fillInputs();

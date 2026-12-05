@@ -381,6 +381,10 @@ def inputs(conn, code, P, vrows=None):
         shares = (sc + (sp or 0) - (tc or 0) - (tp or 0)) if sc else None
         from . import standards as _st          # 화면 H·M과 같은 규칙: 합계 줄 → 감가+무형+사용권 → WiseReport EBITDA − 영업이익
         da, da_note = _st.da_amount(lambda yy, k: v(yy, k), y, _st.wr_ebitda(conn, code, y), v(y, "acc_op"))
+        if da is None:
+            lf = db.last_fetch(conn, "da_status", f"{code}:{y}")
+            if lf and lf["note"]:
+                da_note = f"감가상각비 없음 — {lf['note']}"
         lease_face = v(y, "acc_lease_face") or 0
         lease_x = no.get("lease") or v(y, "acc_lease_xbrl")
         lease_add = (lease_x or 0) if not lease_face else 0     # 본문에 리스부채가 없으면 주석 값을 순차입금에 더함

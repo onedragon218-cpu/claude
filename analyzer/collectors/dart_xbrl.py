@@ -25,6 +25,10 @@ DA_TOTAL = ["AdjustmentsForDepreciationAndAmortisationExpense", "DepreciationAnd
 DEP = ["AdjustmentsForDepreciationExpense", "DepreciationExpense", "DepreciationPropertyPlantAndEquipment"]
 AMORT = ["AdjustmentsForAmortisationExpense", "AmortisationExpense", "AmortisationIntangibleAssetsOtherThanGoodwill"]
 ROU = ["DepreciationRightofuseAssets", "AdjustmentsForDepreciationOfRightofuseAssets", "DepreciationOfRightofuseAssets"]
+# 2026-12-05: 목록에 없는 이름(회사 확장 요소·미국식 철자 등)도 끝부분 규칙으로 받는다(목록 이름이 있으면 그것이 먼저)
+DA_RX = re.compile(r"^(AdjustmentsFor)?DepreciationAndAmorti[sz]ation(Expense)?$", re.I)
+DEP_RX = re.compile(r"^(AdjustmentsFor)?Depreciation(Expense)?(OfPropertyPlantAndEquipment|PropertyPlantAndEquipment)?(Expense)?$", re.I)
+AMORT_RX = re.compile(r"^(AdjustmentsFor)?Amorti[sz]ation(Expense)?(OfIntangibleAssets|IntangibleAssets(OtherThanGoodwill)?)?(Expense)?$", re.I)
 LEASE = ["LeaseLiabilities"]
 LEASE_PARTS = ["CurrentLeaseLiabilities", "NoncurrentLeaseLiabilities"]
 
@@ -68,10 +72,11 @@ def parse_instance(xml):
     """인스턴스 문서 → [{'concept', 'scope', 'start', 'end', 'instant', 'value'}]"""
     ctx = _parse_contexts(xml)
     names = set(DA_TOTAL + DEP + AMORT + ROU + LEASE + LEASE_PARTS)
+    rx = (DA_RX, DEP_RX, AMORT_RX)
     facts = []
     for m in re.finditer(r"<([\w-]+:)?([A-Za-z0-9_]+)\b([^>]*\bcontextRef=\"([^\"]+)\"[^>]*)>([^<]*)</", xml):
         concept = m.group(2)
-        if concept not in names:
+        if concept not in names and not any(r.match(concept) for r in rx):
             continue
         c = ctx.get(m.group(4))
         if not c:
@@ -105,9 +110,23 @@ def _instant_period(instant, fy_end_month=12):
 def extract(facts):
     """facts → {(year, period): {'acc_da_total'|'acc_dep'|'acc_amort'|'acc_rou_dep'|'acc_lease_xbrl': 값}}
     연결(C) 값이 있으면 연결만, 없으면 차원 없음(N) → 별도(S) 순."""
-    have = {f["scope"] for f in facts}
-    use = "C" if "C" in have else ("N" if "N" in have else "S")
-    facts = [f for f in facts if f["scope"] == use]
+    # 2026-12-05: 범위(연결·차원 없음·별도)를 계정 묶음마다 고른다. 예전엔 전체에서 하나만 골라,
+    # 리스부채는 '연결' 축으로, 감가상각비는 차원 없이 적은 회사에서 감가상각비가 통째로 빠질 수 있었음
+    def group(c):
+        if c in DA_TOTAL or DA_RX.match(c):
+            return "da"
+        if c in AMORT or AMORT_RX.match(c):
+            return "amort"
+        if c in ROU:
+            return "rou"
+        if c in DEP or DEP_RX.match(c):
+            return "dep"
+        return "lease"
+    have = {}
+    for f in facts:
+        have.setdefault(group(f["concept"]), set()).add(f["scope"])
+    use = {g: ("C" if "C" in sc else ("N" if "N" in sc else "S")) for g, sc in have.items()}
+    facts = [f for f in facts if f["scope"] == use[group(f["concept"])]]
     by = {}
 
     def put(key, per, concept, v):
@@ -124,11 +143,11 @@ def extract(facts):
         per = _period(f["start"], f["end"])
         if not per or per[0] is None:
             continue
-        for key, lst in (("da", DA_TOTAL), ("dep", DEP), ("amort", AMORT), ("rou", ROU)):
-            if f["concept"] in lst:
-                put(key, per, f["concept"], abs(f["value"]))
+        g = group(f["concept"])
+        if g in ("da", "dep", "amort", "rou"):
+            put(g, per, f["concept"], abs(f["value"]))
     out = {}
-    pick = lambda d, order: next((d[c] for c in order if c in d), None)
+    pick = lambda d, order: next((d[c] for c in order if c in d), next(iter(d.values()), None))   # 목록 이름 먼저, 없으면 규칙으로 받은 것
     for per, slot in by.items():
         r = {}
         if "da" in slot:
@@ -140,7 +159,7 @@ def extract(facts):
             r["acc_amort"] = pick(slot["amort"], AMORT)
         # 사용권자산 상각은 감가상각비가 '현금흐름표 조정 항목'이나 '유형자산 감가상각'일 때만 더한다
         # (주석의 DepreciationExpense는 사용권자산 상각을 이미 포함할 수 있어 이중 계산을 피함)
-        if "rou" in slot and dep_concept != "DepreciationExpense":
+        if "rou" in slot and dep_concept not in (None, "DepreciationExpense"):
             r["acc_rou_dep"] = pick(slot["rou"], ROU)
         if "lease" in slot:
             lz = slot["lease"]

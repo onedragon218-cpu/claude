@@ -320,6 +320,14 @@ class T(unittest.TestCase):
         got = x.extract(x.parse_instance(xml))
         self.assertEqual(got[(2025, "FY")], {"acc_dep": 700, "acc_amort": 20, "acc_rou_dep": 50, "acc_lease_xbrl": 130})
         self.assertEqual(got[(2024, "FY")], {"acc_dep": 680})          # 분기 3개월 값·별도·다른 차원 값은 제외
+        # 2026-12-05: 감가상각비는 차원 없이, 리스부채는 '연결' 축으로 적은 회사 → 감가상각비가 빠지지 않아야 함(묶음마다 범위 선택)
+        nd = lambda cid, period: f'<xbrli:context id="{cid}"><xbrli:entity></xbrli:entity><xbrli:period>{period}</xbrli:period></xbrli:context>'
+        xml2 = "<xbrli:xbrl>" + nd("N25", y25) + ctx("I25", "ConsolidatedMember", "<xbrli:instant>2025-12-31</xbrli:instant>") + \
+            '<ifrs-full:AdjustmentsForDepreciationExpense contextRef="N25">300</ifrs-full:AdjustmentsForDepreciationExpense>' \
+            '<entity00126380:AdjustmentsForAmortizationExpense contextRef="N25">40</entity00126380:AdjustmentsForAmortizationExpense>' \
+            '<ifrs-full:LeaseLiabilities contextRef="I25">90</ifrs-full:LeaseLiabilities></xbrli:xbrl>'
+        got2 = x.extract(x.parse_instance(xml2))
+        self.assertEqual(got2[(2025, "FY")], {"acc_dep": 300, "acc_amort": 40, "acc_lease_xbrl": 90})   # 미국식 철자·회사 확장 요소도 받음
 
     def test_leverage_grading(self):
         pipeline.analyze("253450", 2026, offline=True, conn=self.conn)

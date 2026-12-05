@@ -656,6 +656,9 @@ def ensure_xbrl(conn, code, P, stats):
     per = next((p for p in ("Q3", "H1", "Q1") if db.current_fact(conn, code, cy, "acc_revenue", p)), None)
     if per and not _has_da(conn, code, cy, per):
         jobs.append((cy, {"Q3": "11014", "H1": "11012", "Q1": "11013"}[per]))
+    def why(y, per, msg):                         # 감가상각비를 끝내 못 채운 이유(화면 O·H에 표시, 2026-12-05)
+        if per == "FY":
+            db.log_fetch(conn, "da_status", f"{code}:{y}", code, False, 0, msg)
     for y, reprt in jobs:
         per = dart.REPRT_PERIOD[reprt]
         if _has_da(conn, code, y, per):          # 앞서 받은 파일의 전기 값으로 채워졌으면 건너뜀
@@ -663,10 +666,13 @@ def ensure_xbrl(conn, code, P, stats):
         rc = _report_rcept(conn, code, y, reprt)
         if not rc:
             stats.notes.append(f"{y} {dart.REPRT_NAME[reprt]} 접수번호를 몰라 XBRL을 받지 못함(공시 목록 확인 후 다시 시도)")
+            why(y, per, "사업보고서 접수번호를 몰라 XBRL 원본을 받지 못함")
             continue
         key = f"{code}:{rc}"
         if db.fetched_recently(conn, "dart_xbrl", key, config.TTL_DAYS["dart_report_missing"]) and \
                 not os.path.exists(dart_xbrl.path_for(code, rc)):
+            lf = db.last_fetch(conn, "dart_xbrl", key)
+            why(y, per, "XBRL 원본 받기 실패(다음 갱신 때 다시 시도)" + (f": {lf['note'][:80]}" if lf and lf["note"] else ""))
             continue
         try:
             if not os.path.exists(dart_xbrl.path_for(code, rc)):
@@ -674,9 +680,12 @@ def ensure_xbrl(conn, code, P, stats):
             vals = dart_xbrl.fetch(code, rc, reprt)
             ingest_xbrl(conn, code, rc, y, vals, stats)
             db.log_fetch(conn, "dart_xbrl", key, code, True, len(vals))
+            if not _has_da(conn, code, y, per):
+                why(y, per, "XBRL 원본은 받았지만 감가상각비 항목을 찾지 못함(회사 고유 이름일 수 있음)")
         except (dart.DartUnavailable, ValueError) as e:
             db.log_fetch(conn, "dart_xbrl", key, code, False, 0, str(e))
             stats.notes.append(f"{y} XBRL 원본 미확보: {e}")
+            why(y, per, f"XBRL 원본 받기 실패: {str(e)[:80]}")
             if "API_KEY" in str(e) or "접속 실패" in str(e):
                 break
 
@@ -947,7 +956,7 @@ def fetch_capital(conn, code, P, stats=None, corp=None):
 
 
 RECALC_KEY = "recalc"        # 새 계산 규칙을 설치한 뒤 회사마다 한 번(키 = 해석 규칙 버전 + 계산 판)
-RECALC_VER = 6               # 3: 고쳐 실은 숫자·10년 주가·수정 계수, 4: 한 해는 한 보고서·중단영업 귀속 줄, 5: 기준 보고서·허용 오차, 6: 지배 줄 포함 기준 보고서·계산값 비우기(2026-11-30)
+RECALC_VER = 7               # 7: 감가상각비 없는 해 XBRL 다시 해석(2026-12-05), 3: 고쳐 실은 숫자·10년 주가·수정 계수, 4: 한 해는 한 보고서·중단영업 귀속 줄, 5: 기준 보고서·허용 오차, 6: 지배 줄 포함 기준 보고서·계산값 비우기(2026-11-30)
 
 
 def recalc_todo(conn):
@@ -968,6 +977,11 @@ def recalc_one(conn, code, P, has_key=None):
     for r in conn.execute("SELECT DISTINCT fiscal_year, period FROM observations WHERE stock_code=? AND source='DART'", (code,)).fetchall():
         select_facts(conn, code, r["fiscal_year"], r["period"], via="새 기준으로 대표값 다시 고름")   # 나중에 고쳐 실은 숫자 우선(2026-11-28)
     conn.commit()
+    if has_key:                       # 감가상각비 없는 해: 보관한 XBRL은 새 해석 규칙으로 다시 읽고, 없으면 받음(DART만, 2026-12-05)
+        try:
+            ensure_xbrl(conn, code, P, Stats())
+        except Exception:             # noqa: BLE001 — 보조 자료라 실패해도 재계산은 계속
+            pass
     if price_history_due(conn, code, P):
         refresh_price_history(conn, code, P)
     validate.validate_accounts(conn, code, P)
