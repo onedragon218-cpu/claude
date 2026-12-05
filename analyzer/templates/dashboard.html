@@ -1982,8 +1982,11 @@ function v5compute(p){
     imp.cons_roe = order.filter(y=>G(y).kind!=='실적' && y>last).slice(0,3).map(y=>({year:y, roe:out[y].roe ?? null, raw:G(y).roe_raw ?? null}));
     { const vals = imp.cons_roe.map(c=>c.roe).filter(v=>v!=null); imp.cons_med = v5med(vals); imp.cons_n = vals.length; }
     if (L.shares && L.eq>0 && ke!=null){ const pbr = price*L.shares/L.eq; imp.pbr = pbr; imp.roe_w1 = ke*pbr; }
+    imp.ev_med = out[last].ev_med; imp.ev_min = out[last].ev_min; imp.ev_n = out[last].ev_n;
     if (L.shares && L.nd!=null && L.op!=null && L.da!=null){ const eb = L.op + L.da; imp.ebitda = eb; imp.ev_now = eb<=0 ? null : (price*L.shares + L.nd + (L.nci||0))/eb;
-      imp.ev_med = out[last].ev_med; imp.ev_min = out[last].ev_min; imp.ev_n = out[last].ev_n; } }
+      if (eb<=0) imp.ev_now_why = `${last}년 EBITDA 0 이하(적자)`; }
+    else { const miss = [['주식수', L.shares], ['순차입금', L.nd!=null], ['영업이익', L.op!=null], ['감가상각', L.da!=null]].filter(a=>!a[1]).map(a=>a[0]);
+      imp.ev_now_why = `${last}년 ${miss.join('·')} 없음`; } }
   out.implied = imp;
   return out;
 }
@@ -2013,7 +2016,7 @@ function v5impHtml(m){
     cell('앞으로 3년 컨센서스 ROE(보정) 중앙값', big(m.cons_med, pc) + (m.cons_n ? ` <span class="muted">(${m.cons_n}개 연도)</span>` : '') + cmp(m.roe_w1, m.cons_med, '컨센서스') + `<div class="muted" style="font-size:12px">${consTxt}</div>`)]);
   const evc = (m.ev_now==null || m.ev_med==null) ? '' : m.ev_now <= m.ev_min ? chip('과거 최저 이하', 'b-OK') : m.ev_now < m.ev_med ? chip('과거 중앙보다 낮음', 'b-OK') : m.ev_now > m.ev_med ? chip('과거 중앙보다 높음', 'b-WARN') : chip('과거 중앙과 같음', 'b-INFO');
   t += row([
-    cell('지금 EV/EBITDA', big(m.ev_now, x) + evc),
+    cell('지금 EV/EBITDA', big(m.ev_now, x) + (m.ev_now==null && m.ev_now_why ? ` <span class="muted">(${esc(m.ev_now_why)})</span>` : '') + evc),
     cell('과거 연말 배수 최저 · 중앙', m.ev_med==null ? big(null, x) + lack(m.ev_n, m.ev_min_n) : `<span style="font-size:20px;font-weight:700">${x(m.ev_min)} · ${x(m.ev_med)}</span> <span class="muted">(${m.ev_n}년)</span>`)]);
   t += `<div class="muted" style="font-size:12px">영속 ROE = Ke × PBR(초과이익이 줄지 않는다고 볼 때 지금 주가를 설명하는 ROE). '낮게/높게 반영' = 차이 1%p 넘을 때. 컨센서스 ROE = 보정(×0.83) 순이익 ÷ 평균 자본(②와 같은 값, 마우스를 올리면 증권사 원래 값). 추정 증권사가 1곳뿐이면 1곳의 의견임.</div>`;
   return t;

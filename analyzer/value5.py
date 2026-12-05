@@ -70,11 +70,17 @@ def implied(data, rows):
         pbr = price * sh / eq
         out["pbr"] = pbr
         out["roe_w1"] = ke * pbr                               # 주가 = 자본 × ROE ÷ Ke 를 ROE로 푼 값
+    out.update(ev_med=rows[ly].get("ev_med"), ev_min=rows[ly].get("ev_min"), ev_n=rows[ly].get("ev_n"))
     if sh and L.get("nd") is not None and L.get("op") is not None and L.get("da") is not None:
         eb = L["op"] + L["da"]
         out["ebitda"] = eb
         out["ev_now"] = None if eb <= 0 else (price * sh + L["nd"] + (L.get("nci") or 0)) / eb
-        out.update(ev_med=rows[ly].get("ev_med"), ev_min=rows[ly].get("ev_min"), ev_n=rows[ly].get("ev_n"))
+        if eb <= 0:
+            out["ev_now_why"] = f"{ly}년 EBITDA 0 이하(적자)"
+    else:
+        miss = [nm for nm, ok in (("주식수", sh), ("순차입금", L.get("nd") is not None), ("영업이익", L.get("op") is not None),
+                                  ("감가상각", L.get("da") is not None)) if not ok]
+        out["ev_now_why"] = f"{ly}년 {'·'.join(miss)} 없음"
     return out
 
 

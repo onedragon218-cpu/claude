@@ -608,6 +608,9 @@ class T(unittest.TestCase):
         self.assertAlmostEqual(im["pbr"], 0.5)
         self.assertAlmostEqual(im["roe_w1"], 0.04)
         self.assertAlmostEqual(im["ev_now"], 700 / 120)
+        Y[2025]["op"] = -30.0                                   # EBITDA = −30 + 20 ≤ 0 → 지금 배수 없음, 이유 표시
+        im2 = value5.compute(data)["implied"]
+        self.assertIsNone(im2["ev_now"]); self.assertEqual(im2["ev_now_why"], "2025년 EBITDA 0 이하(적자)")
         self.assertEqual([c["year"] for c in im["cons_roe"]], [2026])       # 앞으로 3년 중 있는 해만
         self.assertAlmostEqual(im["cons_med"], 100 / 1050)                  # 보정 순이익 ÷ 평균 자본(1000→1100)
         self.assertEqual((im["nroe_min"], im["ev_min_n"]), (3, 5))
