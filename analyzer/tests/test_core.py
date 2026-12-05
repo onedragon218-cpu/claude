@@ -328,6 +328,19 @@ class T(unittest.TestCase):
             '<ifrs-full:LeaseLiabilities contextRef="I25">90</ifrs-full:LeaseLiabilities></xbrli:xbrl>'
         got2 = x.extract(x.parse_instance(xml2))
         self.assertEqual(got2[(2025, "FY")], {"acc_dep": 300, "acc_amort": 40, "acc_lease_xbrl": 90})   # 미국식 철자·회사 확장 요소도 받음
+        # 2026-12-05-5: 못 찾았을 때 진단 — 보관 ZIP 안 비슷한 이름과 차원 수(상각후원가는 제외)
+        import io as _io, zipfile as _zf, tempfile as _tf, unittest.mock as _mk
+        xml3 = "<xbrli:xbrl>" + nd("N25", y25) + ctx("CX", "ConsolidatedMember", y25, '<xbrldi:explicitMember dimension="ifrs-full:SegmentsAxis">x:DSMember</xbrldi:explicitMember>') + \
+            '<entity00126380:DepreciationOfTangibleAssetsCustom contextRef="N25">7</entity00126380:DepreciationOfTangibleAssetsCustom>' \
+            '<entity00126380:DepreciationOfTangibleAssetsCustom contextRef="CX">3</entity00126380:DepreciationOfTangibleAssetsCustom>' \
+            '<ifrs-full:FinancialAssetsAtAmortisedCost contextRef="N25">9</ifrs-full:FinancialAssetsAtAmortisedCost></xbrli:xbrl>'
+        self.assertEqual(x.extract(x.parse_instance(xml3)), {})
+        with _tf.TemporaryDirectory() as td, _mk.patch.object(x, "path_for", lambda c, r: os.path.join(td, "z.zip")):
+            buf = _io.BytesIO()
+            with _zf.ZipFile(buf, "w") as z:
+                z.writestr("a.xbrl", xml3)
+            open(os.path.join(td, "z.zip"), "wb").write(buf.getvalue())
+            self.assertEqual(x.da_candidates("005930", "1"), ["DepreciationOfTangibleAssetsCustom(차원 없음·연결 1·기타 차원 1)"])
 
     def test_leverage_grading(self):
         pipeline.analyze("253450", 2026, offline=True, conn=self.conn)

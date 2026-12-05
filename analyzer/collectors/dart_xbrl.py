@@ -181,6 +181,32 @@ def parse_zip(data):
     return extract(facts)
 
 
+def da_candidates(code, rcept_no, limit=6):
+    """감가상각을 못 찾았을 때 진단용(2026-12-05): 보관 ZIP에서 이름에 Depreciation/Amortisation이 든 요소와 붙은 차원 수.
+    반환 예: ['entity00126380_DepreciationOfPPE(연결 2·기타 차원 14)']. 읽기만 함."""
+    p = path_for(code, rcept_no)
+    if not os.path.exists(p):
+        return []
+    with open(p, "rb") as f:
+        z = zipfile.ZipFile(io.BytesIO(f.read()))
+    cnt = {}
+    for n in z.namelist():
+        if not n.lower().endswith(".xbrl"):
+            continue
+        xml = z.read(n).decode("utf-8", "replace")
+        ctx = _parse_contexts(xml)
+        for m in re.finditer(r"<([\w-]+:)?([A-Za-z0-9_]+)\b([^>]*\bcontextRef=\"([^\"]+)\"[^>]*)>([^<]*)</", xml):
+            c = m.group(2)
+            if not re.search(r"Depreciat|Amorti[sz]", c, re.I) or re.search(r"Amorti[sz]edCost", c, re.I):
+                continue
+            cx = ctx.get(m.group(4))
+            ok = cx is not None and _scope(cx["dims"]) is not None
+            d = cnt.setdefault(c, [0, 0])
+            d[0 if ok else 1] += 1
+    top = sorted(cnt.items(), key=lambda kv: (-kv[1][0], -kv[1][1]))[:limit]
+    return [f"{k}(차원 없음·연결 {a}·기타 차원 {b})" for k, (a, b) in top]
+
+
 def path_for(code, rcept_no):
     return os.path.join(config.DATA_DIR, "raw", code, f"xbrl_{rcept_no}.zip")
 

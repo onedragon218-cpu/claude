@@ -363,6 +363,8 @@ def collect(conn, code, P, stats, offline=False, fresh=False):
             stats.notes.append(f"{y} 사업보고서 미확보: {e}")
             if "API_KEY" in str(e) or "접속 실패" in str(e):
                 break
+        except Exception as e:             # noqa: BLE001 — 깨진 보관 파일 등: 그해 이유만 남기고 다음 해 계속(2026-12-05)
+            why(y, per, f"XBRL 원본({rc}) 읽기 오류: {type(e).__name__}: {str(e)[:80]}")
 
     # 3) 연말 주식 수
     for y in (need["share_years"] if has_key else []):
@@ -681,13 +683,20 @@ def ensure_xbrl(conn, code, P, stats):
             ingest_xbrl(conn, code, rc, y, vals, stats)
             db.log_fetch(conn, "dart_xbrl", key, code, True, len(vals))
             if not _has_da(conn, code, y, per):
-                why(y, per, "XBRL 원본은 받았지만 감가상각비 항목을 찾지 못함(회사 고유 이름일 수 있음)")
+                try:
+                    cand = dart_xbrl.da_candidates(code, rc)
+                except Exception:          # noqa: BLE001 — 진단용
+                    cand = []
+                why(y, per, f"XBRL 원본({rc})은 받았지만 감가상각비 항목을 찾지 못함 — " +
+                    ("파일 안 비슷한 이름: " + ", ".join(cand) if cand else "이름에 Depreciation·Amortisation이 든 항목이 파일에 없음"))
         except (dart.DartUnavailable, ValueError) as e:
             db.log_fetch(conn, "dart_xbrl", key, code, False, 0, str(e))
             stats.notes.append(f"{y} XBRL 원본 미확보: {e}")
             why(y, per, f"XBRL 원본 받기 실패: {str(e)[:80]}")
             if "API_KEY" in str(e) or "접속 실패" in str(e):
                 break
+        except Exception as e:             # noqa: BLE001 — 깨진 보관 파일 등: 그해 이유만 남기고 다음 해 계속(2026-12-05)
+            why(y, per, f"XBRL 원본({rc}) 읽기 오류: {type(e).__name__}: {str(e)[:80]}")
 
 
 def check_disclosures(conn, code, lst):
@@ -956,7 +965,7 @@ def fetch_capital(conn, code, P, stats=None, corp=None):
 
 
 RECALC_KEY = "recalc"        # 새 계산 규칙을 설치한 뒤 회사마다 한 번(키 = 해석 규칙 버전 + 계산 판)
-RECALC_VER = 7               # 7: 감가상각비 없는 해 XBRL 다시 해석(2026-12-05), 3: 고쳐 실은 숫자·10년 주가·수정 계수, 4: 한 해는 한 보고서·중단영업 귀속 줄, 5: 기준 보고서·허용 오차, 6: 지배 줄 포함 기준 보고서·계산값 비우기(2026-11-30)
+RECALC_VER = 8               # 8: XBRL 읽기 오류·후보 이름 기록(2026-12-05-5), 7: 감가상각비 없는 해 XBRL 다시 해석(2026-12-05), 3: 고쳐 실은 숫자·10년 주가·수정 계수, 4: 한 해는 한 보고서·중단영업 귀속 줄, 5: 기준 보고서·허용 오차, 6: 지배 줄 포함 기준 보고서·계산값 비우기(2026-11-30)
 
 
 def recalc_todo(conn):

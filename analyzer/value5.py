@@ -385,6 +385,8 @@ def inputs(conn, code, P, vrows=None):
             lf = db.last_fetch(conn, "da_status", f"{code}:{y}")
             if lf and lf["note"]:
                 da_note = f"감가상각비 없음 — {lf['note']}"
+            else:                               # 2026-12-05-5: 점검 기록이 없으면 그 사실을 그대로 적음(짐작하지 않음)
+                da_note = "감가상각비 없음 — DART 본문에 상각비 줄이 없고, XBRL 주석 점검 기록도 없음(새 판 재계산 전이거나 점검이 중간에 멈춤 → [갱신] 뒤 다시 확인)"
         lease_face = v(y, "acc_lease_face") or 0
         lease_x = no.get("lease") or v(y, "acc_lease_xbrl")
         lease_add = (lease_x or 0) if not lease_face else 0     # 본문에 리스부채가 없으면 주석 값을 순차입금에 더함
