@@ -364,6 +364,14 @@ def _rf_table():
     return {k: v / 100 for k, v in rates.table(load_assumptions())[0].items()}
 
 
+def da_from_doc(conn, code, y):
+    """그해 대표 감가상각(감가상각비 또는 합계 줄)이 사업보고서 원문 주석 표에서 온 값인가"""
+    return conn.execute(
+        "SELECT 1 FROM observations o JOIN facts f ON f.stock_code=o.stock_code AND f.fiscal_year=o.fiscal_year AND f.period=o.period "
+        "AND f.metric=o.metric AND f.is_current=1 AND f.source_ref=o.source_ref AND f.value=o.value WHERE o.stock_code=? AND o.fiscal_year=? "
+        "AND o.period='FY' AND o.col='원문주석' AND o.metric IN ('acc_dep','acc_da_total')", (code, y)).fetchone() is not None
+
+
 def inputs(conn, code, P, vrows=None):
     cy = P["current"]
     f = {(r["fiscal_year"], r["period"], r["metric"]): r["value"] for r in
@@ -381,6 +389,11 @@ def inputs(conn, code, P, vrows=None):
         shares = (sc + (sp or 0) - (tc or 0) - (tp or 0)) if sc else None
         from . import standards as _st          # 화면 H·M과 같은 규칙: 합계 줄 → 감가+무형+사용권 → WiseReport EBITDA − 영업이익
         da, da_note = _st.da_amount(lambda yy, k: v(yy, k), y, _st.wr_ebitda(conn, code, y), v(y, "acc_op"))
+        da_src = None
+        if da is not None and da_from_doc(conn, code, y):   # 2026-12-06: 사업보고서 원문 주석 표에서 읽은 값이면 출처·검증 문구를 붙임
+            da_src = "doc"
+            lf = db.last_fetch(conn, "da_status", f"{code}:{y}")
+            da_note = f"{da_note} — " + (lf["note"] if lf and lf["ok"] and lf["note"] else "사업보고서 원문 주석 표에서 읽음")
         if da is None:
             lf = db.last_fetch(conn, "da_status", f"{code}:{y}")
             if lf and lf["note"]:
@@ -410,7 +423,7 @@ def inputs(conn, code, P, vrows=None):
             "interest_src": "XBRL 이자비용" if interest_x is not None else ("현금흐름표 이자 지급" if interest_cf is not None else None),
             "mat1": fa.get("debt_cur"), "mat2": no.get("mat2"), "mat3": no.get("mat3"),
             "rf": rf.get(y) if y in rf else rf.get(max([k for k in rf if k <= y], default=min(rf)) if rf else None),
-            "wacc": wacc.get(y), "px_raw": v(y, "price_close_raw"), "da_note": da_note,
+            "wacc": wacc.get(y), "px_raw": v(y, "price_close_raw"), "da_note": da_note, "da_src": da_src,
         }
     # 공통 재료는 가치평가(G)와 같은 값을 쓴다(같은 이름이면 같은 식): 세율·FCFF·주식수·순차입금·비지배지분·WACC·Ke 기준 금리
     G = {r["year"]: r for r in (vrows or [])}

@@ -56,7 +56,7 @@ def ingest_statement(conn, code, d, fs_div="CFS", via="OpenDART API", stats=None
     # 같은 보고서를 다시 해석하면(해석 규칙 버전이 바뀜) 그 보고서의 예전 해석값을 지우고 새로 넣음(2026-11-28).
     # 예전엔 INSERT OR IGNORE라 잘못 해석된 값(예: 총포괄손익 귀속 줄을 지배순이익으로)이 고쳐지지 않고 남았음. XBRL 주석 값은 그대로 둠
     keys = sorted(dart.ALL_KEYS)
-    conn.execute(f"DELETE FROM observations WHERE stock_code=? AND source='DART' AND source_ref=? AND (col IS NULL OR col<>'XBRL주석') "
+    conn.execute(f"DELETE FROM observations WHERE stock_code=? AND source='DART' AND source_ref=? AND (col IS NULL OR col NOT IN ('XBRL주석','원문주석')) "
                  f"AND metric IN ({','.join('?' * len(keys))})", [code, m["rcept_no"]] + keys)
     for (y, period, key, v, col) in p["values"]:
         db.add_observation(conn, code, y, key, v, period=period, unit=ACC_UNIT[key], basis=fs_div, source="DART",
@@ -84,7 +84,7 @@ def select_facts(conn, code, y, period, via=None, stats=None):
     cnt = {}
     for k in CORE:
         for o in db.observations(conn, code, y, k, period):
-            if o["source"] == "DART" and o["report_year"] is not None and (o["col"] or "") != "XBRL주석":
+            if o["source"] == "DART" and o["report_year"] is not None and (o["col"] or "") not in ("XBRL주석", "원문주석"):
                 c = cnt.setdefault(o["source_ref"], [0, o["report_year"]])
                 c[0] += 1
     base_ref = max(cnt, key=lambda r: (cnt[r][0], cnt[r][1], r)) if cnt else None
@@ -104,7 +104,7 @@ def select_facts(conn, code, y, period, via=None, stats=None):
         # 처음 보고한 숫자는 관측값으로 남기고, 다르면 메모에 함께 적음. 예전엔 그해 자신의 보고서(처음 보고한 숫자)를 썼음
         in_base = [o for o in obs if o["source_ref"] == base_ref]
         if in_base:
-            best = max(in_base, key=lambda o: (o["col"] or "") != "XBRL주석")
+            best = max(in_base, key=lambda o: {"XBRL주석": 1, "원문주석": 0}.get(o["col"] or "", 2))   # 본문 > XBRL 주석 > 원문 주석 표
         elif key in ("acc_ni_owner", "acc_ni_nci") and base_ref is not None:
             # 지배·비지배 순이익은 당기순이익과 같은 보고서에서만(다른 보고서 값을 섞으면 합이 안 맞음 — 이노션 2020, LX하우시스 2016).
             # 기준 보고서에 없으면 비워 두고, 비지배지분이 없는 회사면 계산 단계에서 당기순이익으로 채움
@@ -407,6 +407,10 @@ def collect(conn, code, P, stats, offline=False, fresh=False):
             ensure_xbrl(conn, code, P, stats)
         except dart.DartUnavailable as e:
             stats.notes.append(f"XBRL 원본 미확보: {e}")
+        try:                          # XBRL로도 못 채운 과거 연도: 사업보고서 원문 주석 표(2026-12-06)
+            ensure_doc_da(conn, code, P, stats, allow_fetch=True)
+        except Exception as e:        # noqa: BLE001 — 보조 자료라 실패해도 분석은 계속
+            stats.notes.append(f"원문 주석 보충 실패: {type(e).__name__}: {e}")
 
     # 5-0) 10년 연말 주가 — 키움 한 출처로 수정주가·수정 전 가격을 함께(2026-11-28 전수 점검 C1·C3). 한 달마다, 또는 수정 전 가격이 빠진 해가 있으면
     if not offline and price_history_due(conn, code, P):
@@ -699,6 +703,174 @@ def ensure_xbrl(conn, code, P, stats):
             why(y, per, f"XBRL 원본({rc}) 읽기 오류: {type(e).__name__}: {str(e)[:80]}")
 
 
+DOC_COL = "원문주석"
+DOC_TOL = 0.05        # 원문 주석 값 검증 허용 차이(다른 출처 비교·두 보고서 대조)
+
+
+def _doc_sum(v):
+    """standards.da_amount와 같은 순서: 합계 줄 → 감가상각 + 무형자산상각 + 사용권자산상각"""
+    if v.get("acc_da_total") is not None:
+        return v["acc_da_total"]
+    if v.get("acc_dep") is not None:
+        return v["acc_dep"] + (v.get("acc_amort") or 0) + (v.get("acc_rou_dep") or 0)
+    return None
+
+
+def _da_other(conn, code, y):
+    """원문 주석 표가 아닌 출처(재무제표 본문·XBRL 주석, 없으면 WiseReport EBITDA − 영업이익)로 정해진 그해 감가상각 합"""
+    from . import standards
+    def get(yy, k):
+        r = db.current_fact(conn, code, yy, k, "FY")
+        if r is None or r["value"] is None:
+            return None
+        doc = conn.execute("SELECT 1 FROM observations WHERE stock_code=? AND fiscal_year=? AND period='FY' AND metric=? AND col=?",
+                           (code, yy, k, DOC_COL)).fetchone()
+        other = conn.execute("SELECT 1 FROM observations WHERE stock_code=? AND fiscal_year=? AND period='FY' AND metric=? AND "
+                             "source='DART' AND (col IS NULL OR col<>?)", (code, yy, k, DOC_COL)).fetchone()
+        return None if (doc and not other) else r["value"]
+    op = db.current_fact(conn, code, y, "acc_op", "FY")
+    da, _n = standards.da_amount(get, y, standards.wr_ebitda(conn, code, y), op["value"] if op is not None else None)
+    return da
+
+
+def ensure_doc_da(conn, code, P, stats, allow_fetch=True):
+    """XBRL로도 감가상각비를 못 채운 과거 연도: 사업보고서 원문 '연결재무제표 주석'의 현금흐름 조정내역 표에서 읽는다(2026-12-06).
+    틀린 값이 들어가지 않게:
+      ① 회사 검증 — 다른 출처(본문·XBRL·WiseReport) 값이 있는 가장 가까운 연도의 원문을 같은 규칙으로 읽어 5% 안이어야 함. 비교할 연도가 없으면 쓰지 않음
+      ② 연도 대조 — 그해 보고서 당기 열과 다음 해 보고서 전기 열이 둘 다 있으면 5% 안이어야 함
+      ③ 연결/별도 구분이 검증 연도와 같아야 함
+    값은 '그해를 담은 가장 최근 보고서'(다음 해 보고서 전기 열 = 고쳐 실은 숫자) 규칙대로 select_facts가 고른다.
+    allow_fetch=False(설치 뒤 자동 재계산): 보관본만 다시 읽고 받지 않음 — 받기는 회사 [갱신] 때."""
+    from .collectors import dart_doc
+    vkey = f"{code}:v{dart_doc.VERSION}"
+    if not db.last_fetch(conn, "doc_da_ver", vkey):        # 읽는 규칙이 바뀜 → 예전 원문 값 지우고 다시 고름
+        yrs = [r[0] for r in conn.execute("SELECT DISTINCT fiscal_year FROM observations WHERE stock_code=? AND col=?", (code, DOC_COL))]
+        conn.execute("DELETE FROM observations WHERE stock_code=? AND col=?", (code, DOC_COL))
+        for y in yrs:
+            select_facts(conn, code, y, "FY", via="원문 주석 읽기 규칙 변경으로 다시 고름")
+        conn.commit()
+        db.log_fetch(conn, "doc_da_ver", vkey, code, True, len(yrs), "원문 주석 값 다시 읽기 준비")
+    missing = [y for y in sorted(P["past"]) if not _has_da(conn, code, y, "FY")
+               and db.current_fact(conn, code, y, "acc_revenue", "FY") is not None]
+    if not missing:
+        return
+
+    def why(y, msg):
+        db.log_fetch(conn, "da_status", f"{code}:{y}", code, False, 0, msg)
+
+    refs = [y for y in P["past"] if y not in missing and _da_other(conn, code, y) is not None]
+    if not refs:
+        for y in missing:
+            why(y, "XBRL에 상각비 항목이 없고, 원문 주석 값을 검증할 다른 출처 연도가 없어 원문 값을 쓰지 않음")
+        return
+    later = [r for r in refs if r > max(missing)]
+    R = min(later) if later else max(refs)
+
+    parsed, stop = {}, [False]
+
+    def get_doc(y):
+        if y in parsed:
+            return parsed[y]
+        if stop[0]:
+            parsed[y] = ("err", "DART 키·접속 문제로 이번에는 받지 않음")
+            return parsed[y]
+        rc = _report_rcept(conn, code, y, "11011")
+        if not rc:
+            parsed[y] = ("err", f"{y}년 사업보고서 접수번호를 모름")
+            return parsed[y]
+        key, fresh = f"{code}:{rc}", False
+        try:
+            if not os.path.exists(dart_doc.path_for(code, rc)):
+                if not allow_fetch:
+                    raise dart_doc.NotStored()
+                if db.fetched_recently(conn, "dart_doc", key, config.TTL_DAYS["dart_report_missing"]):
+                    lf = db.last_fetch(conn, "dart_doc", key)
+                    raise dart_doc.DocParseError(f"최근 받기·읽기 실패({(lf['note'] or '')[:80]}) — 7일 뒤 다시 시도")
+                stats.req("DART")
+                fresh = True
+            txt = dart_doc.load(code, rc, allow_fetch)
+            if fresh:
+                db.log_fetch(conn, "dart_doc", key, code, True, 1, "원문 주석 단락 보관")
+            r = dart_doc.parse_notes(txt)
+            r["rc"] = rc
+            parsed[y] = ("ok", r)
+        except dart_doc.NotStored:
+            parsed[y] = ("wait", "원문 주석을 아직 받지 않음(이 회사 [갱신] 때 받음)")
+        except dart.DartUnavailable as e:
+            db.log_fetch(conn, "dart_doc", key, code, False, 0, str(e)[:200])
+            parsed[y] = ("err", f"원문({rc}) 받기 실패: {str(e)[:80]}")
+            if "API_KEY" in str(e) or "접속 실패" in str(e):
+                stop[0] = True
+        except dart_doc.DocParseError as e:
+            if fresh:
+                db.log_fetch(conn, "dart_doc", key, code, False, 0, str(e)[:200])
+            parsed[y] = ("err", f"원문({rc}): {e}")
+        except Exception as e:                 # noqa: BLE001 — 예상 못 한 형식: 그해 이유만 남기고 계속
+            if fresh:
+                db.log_fetch(conn, "dart_doc", key, code, False, 0, f"{type(e).__name__}: {e}"[:200])
+            parsed[y] = ("err", f"원문({rc}) 읽기 오류: {type(e).__name__}: {str(e)[:80]}")
+        return parsed[y]
+
+    # ① 회사 검증
+    st, rr = get_doc(R)
+    if st != "ok":
+        for y in missing:
+            why(y, f"XBRL에 상각비 항목이 없음 — 원문 주석 검증용 {R}년 보고서를 읽지 못함: {rr}")
+        return
+    ref, ds = _da_other(conn, code, R), _doc_sum(rr["cur"])
+    if ds is None or not ref or ref <= 0:
+        for y in missing:
+            why(y, f"XBRL에 상각비 항목이 없음 — {R}년 원문 주석 값 또는 비교 값이 없어 원문 값을 쓰지 않음")
+        return
+    diff = abs(ds - ref) / ref
+    chk = f"{R}년 비교 원문 {ds / 1e8:,.0f}억 vs 기존 {ref / 1e8:,.0f}억(차이 {diff * 100:.1f}%)"
+    if diff > DOC_TOL:
+        db.log_fetch(conn, "doc_da_check", code, code, False, 0, chk)
+        for y in missing:
+            why(y, f"원문 주석 값을 쓰지 않음 — {chk}, 5% 초과(다른 표를 읽었을 수 있음)")
+        return
+    db.log_fetch(conn, "doc_da_check", code, code, True, 1, f"{chk} · {rr['where']}")
+
+    # ② 연도별: 그해 보고서 당기 열 + 다음 해 보고서 전기 열
+    for y in sorted(missing, reverse=True):
+        get_doc(y)
+    for y in sorted(missing, reverse=True):
+        own, nxt = parsed.get(y), parsed.get(y + 1)
+        cands = []
+        if own and own[0] == "ok":
+            cands.append((own[1], "cur", y))
+        if nxt and nxt[0] == "ok":
+            cands.append((nxt[1], "prior", y + 1))
+        if not cands:
+            why(y, f"XBRL에 상각비 항목이 없음 — 원문 주석: {own[1] if own else '읽지 못함'}")
+            continue
+        bad = [r["basis"] for r, _c, _ry in cands if r["basis"] != rr["basis"]]
+        if bad:
+            why(y, f"원문 주석 값을 쓰지 않음 — 연결/별도 구분이 검증 연도({rr['basis']})와 다름({bad[0]})")
+            continue
+        sums = [(_doc_sum(r[c]), ry) for r, c, ry in cands]
+        if any(v is None for v, _ry in sums):
+            why(y, "원문 주석 표에서 그해 감가상각 합을 만들지 못함")
+            continue
+        if len(sums) == 2 and abs(sums[0][0] - sums[1][0]) > DOC_TOL * max(abs(sums[0][0]), abs(sums[1][0])):
+            why(y, f"원문 주석 값을 쓰지 않음 — {y}년 보고서 {sums[0][0] / 1e8:,.0f}억 vs {y + 1}년 보고서 전기 열 "
+                   f"{sums[1][0] / 1e8:,.0f}억(5% 넘게 다름)")
+            continue
+        for r, c, ry in cands:
+            for k, v in r[c].items():
+                db.add_observation(conn, code, y, k, v, period="FY", unit="원", basis=r["basis"], source="DART",
+                                   source_ref=r["rc"], report_year=ry, col=DOC_COL)
+        select_facts(conn, code, y, "FY", via="DART 사업보고서 원문(주석 표)", stats=stats)
+        conn.commit()
+        if _has_da(conn, code, y, "FY"):
+            used = max(cands, key=lambda t: t[2])
+            db.log_fetch(conn, "da_status", f"{code}:{y}", code, True, 1,
+                         f"사업보고서 원문({used[0]['rc']}, {used[2]}년 보고서 {'당기' if used[1] == 'cur' else '전기'} 열) "
+                         f"{used[0]['where']} · 검증: {chk}" + (" · 두 보고서 값 일치(5% 안)" if len(cands) == 2 else ""))
+        else:
+            why(y, "원문 주석 값을 넣었지만 대표값으로 고르지 못함")
+
+
 def check_disclosures(conn, code, lst):
     """공시 목록을 저장하고, 이미 쓰고 있는 보고서에 대해 새 정정 공시가 있으면 그 연도를 돌려준다."""
     stale = set()
@@ -965,7 +1137,7 @@ def fetch_capital(conn, code, P, stats=None, corp=None):
 
 
 RECALC_KEY = "recalc"        # 새 계산 규칙을 설치한 뒤 회사마다 한 번(키 = 해석 규칙 버전 + 계산 판)
-RECALC_VER = 8               # 8: XBRL 읽기 오류·후보 이름 기록(2026-12-05-5), 7: 감가상각비 없는 해 XBRL 다시 해석(2026-12-05), 3: 고쳐 실은 숫자·10년 주가·수정 계수, 4: 한 해는 한 보고서·중단영업 귀속 줄, 5: 기준 보고서·허용 오차, 6: 지배 줄 포함 기준 보고서·계산값 비우기(2026-11-30)
+RECALC_VER = 9               # 9: 원문 주석 표 감가상각(2026-12-06), 8: XBRL 읽기 오류·후보 이름 기록(2026-12-05-5), 7: 감가상각비 없는 해 XBRL 다시 해석(2026-12-05), 3: 고쳐 실은 숫자·10년 주가·수정 계수, 4: 한 해는 한 보고서·중단영업 귀속 줄, 5: 기준 보고서·허용 오차, 6: 지배 줄 포함 기준 보고서·계산값 비우기(2026-11-30)
 
 
 def recalc_todo(conn):
@@ -990,6 +1162,10 @@ def recalc_one(conn, code, P, has_key=None):
         try:
             ensure_xbrl(conn, code, P, Stats())
         except Exception:             # noqa: BLE001 — 보조 자료라 실패해도 재계산은 계속
+            pass
+        try:                          # 원문 주석: 보관본만 다시 읽음(받기는 회사 [갱신] 때)
+            ensure_doc_da(conn, code, P, Stats(), allow_fetch=False)
+        except Exception:             # noqa: BLE001
             pass
     if price_history_due(conn, code, P):
         refresh_price_history(conn, code, P)

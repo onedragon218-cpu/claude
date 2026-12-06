@@ -4,7 +4,7 @@ import os
 import tempfile
 import unittest
 
-from analyzer import config, db, pipeline, report
+from analyzer import config, db, pipeline, report, value5
 from analyzer.collectors import dart, fnguide
 
 SEED = os.path.join(config.SEED_DIR, "213500")
@@ -341,6 +341,126 @@ class T(unittest.TestCase):
                 z.writestr("a.xbrl", xml3)
             open(os.path.join(td, "z.zip"), "wb").write(buf.getvalue())
             self.assertEqual(x.da_candidates("005930", "1"), ["DepreciationOfTangibleAssetsCustom(차원 없음·연결 1·기타 차원 1)"])
+
+    # ---- 2026-12-06 사업보고서 원문 주석 표(삼성전자 2019 사업보고서 실제 숫자로 만든 DART 원문 XML 모양) ----
+    @staticmethod
+    def _doc_xml(cd, ca, pd, pa, sd=15201148, sa=2385156, unit="(단위 : 백만원)", head=("당기", "전기"), extra_adj=True, dup=False):
+        tr = lambda *c: "<TR>" + "".join(f"<TE>{x}</TE>" if i else f"<TD>{x}</TD>" for i, x in enumerate(c)) + "</TR>"
+        adj = lambda d, a, d2, a2: ("<TABLE><TBODY>" + f"<TR><TH>구&nbsp; 분</TH><TH>{head[0]}</TH><TH>{head[1]}</TH></TR>" +
+            tr("법인세비용", "8,693,324", "16,815,101") +
+            (tr("금융수익", "(3,831,428)", "(3,688,038)") + tr("퇴직급여", "1,171,606", "958,793") if extra_adj else "") +
+            tr("감가상각비", d, d2) + tr("무형자산상각비", a, a2) +
+            (tr("대손상각비(환입)", "(183,380)", "(48,320)") if extra_adj else "") + tr("계", "37,442,682", "43,604,573") + "</TBODY></TABLE>")
+        nature = ("<TABLE>" + tr("구 분", "당기", "전기") + tr("원재료 등의 사용액", "1", "2") + tr("급여", "3", "4") +
+                  tr("감가상각비", "99,999,999", "99,999,999") + "</TABLE>")
+        seg = ("<TABLE>" + tr("구 분", "CE", "IM", "DS", "계") + tr("감가상각비", "530,719", "1,215,268", "23,584,306", "26,573,816") + "</TABLE>")
+        unit_t = f'<TABLE BORDER="0"><TR><TD>{unit}</TD></TR></TABLE>' if unit else ""
+        cons = (f'<P>23. 비용의 성격별 분류</P>{unit_t}{nature}<P>29. 현금흐름표 :</P><P>가. 당기 및 전기 중 영업활동현금흐름의 조정내역</P>'
+                f'<P>(1) 조<SPAN>정&cr;내역</SPAN></P>{unit_t}{adj(cd, ca, pd, pa)}' + (f"<P>조정내역 계속</P>{unit_t}{adj('1', '1', '1', '1')}" if dup else "") +
+                f"<P>31. 부문별 보고</P>{unit_t}{seg}")
+        sep = f"<P>29. 현금흐름표 : 조정내역</P>{unit_t}{adj(f'{sd:,}', f'{sa:,}', '1', '1')}"
+        return ('<?xml version="1.0" encoding="utf-8"?><DOCUMENT><BODY>'
+                '<SECTION-1><TITLE ATOC="Y" AASSOCNOTE="D-0-3-0-0">III. 재무에 관한 사항</TITLE>'
+                '<SECTION-2><TITLE ATOC="Y">2. 연결재무제표</TITLE><P>본문</P></SECTION-2>'
+                f'<SECTION-2><TITLE ATOC="Y" AASSOCNOTE="D-0-3-3-0">3. 연결재무제표 주석</TITLE><TITLE ATOC="N">1. 일반적 사항</TITLE>{cons}</SECTION-2>'
+                '<SECTION-2><TITLE ATOC="Y">4. 재무제표</TITLE><P>별도</P></SECTION-2>'
+                f'<SECTION-2><TITLE ATOC="Y">5. 재무제표 주석</TITLE>{sep}</SECTION-2>'
+                '<SECTION-2><TITLE ATOC="Y">6. 기타 재무에 관한 사항</TITLE></SECTION-2></SECTION-1></BODY></DOCUMENT>')
+
+    def test_doc_notes_parser(self):
+        from analyzer.collectors import dart_doc as d
+        r = d.parse_notes(self._doc_xml("26,573,816", "3,023,822", "25,167,112", "1,314,925"))
+        self.assertEqual(r["basis"], "CFS")                                  # 별도 주석(15,201,148)이 아니라 연결 주석
+        self.assertEqual(r["cur"], {"acc_dep": 26573816e6, "acc_amort": 3023822e6})   # 백만원 → 원, 성격별 분류·부문 표 제외
+        self.assertEqual(r["prior"], {"acc_dep": 25167112e6, "acc_amort": 1314925e6})
+        self.assertIn("29. 현금흐름표", r["where"])
+        r2 = d.parse_notes(self._doc_xml("26,573,816", "3,023,822", "25,167,112", "1,314,925", head=("제 50 기", "제 51 기")))
+        self.assertEqual(r2["cur"]["acc_dep"], 25167112e6)                  # 열 순서가 (전기, 당기)면 바꿔 읽음
+        bad = [dict(unit=None), dict(head=("구분1", "구분2")), dict(extra_adj=False), dict(dup=True)]
+        msgs = ["단위", "열 이름", "찾지 못함", "값이 서로 다름"]
+        for kw, msg in zip(bad, msgs):                                       # 하나라도 어긋나면 값을 내지 않음
+            with self.assertRaises(d.DocParseError) as cm:
+                d.parse_notes(self._doc_xml("26,573,816", "3,023,822", "25,167,112", "1,314,925", **kw))
+            self.assertIn(msg, str(cm.exception))
+        self.assertEqual((d.num("(183,380)"), d.num("-"), d.num("△1,000"), d.num("12)")), (-183380, 0, -1000, None))
+        # 원문 ZIP → 주석 단락만 보관 → 다시 읽어도 같은 결과(목차 아닌 작은 제목에서 단락이 끊기지 않음)
+        import io as _io, zipfile as _zf
+        buf = _io.BytesIO()
+        with _zf.ZipFile(buf, "w") as z:
+            z.writestr("20200330003851_00760.xml", "<DOCUMENT><TITLE ATOC=\"Y\">감사보고서</TITLE></DOCUMENT>")
+            z.writestr("20200330003851.xml", self._doc_xml("26,573,816", "3,023,822", "25,167,112", "1,314,925").encode("utf-8"))
+        kept = d.notes_from_zip(buf.getvalue(), "20200330003851")
+        self.assertEqual(d.parse_notes(kept)["cur"]["acc_dep"], 26573816e6)
+        self.assertNotIn("별도", kept)
+
+    def _doc_setup(self, docs, ref_dep=35952098e6, ref_am=3155561e6):
+        """2019~2021 감가상각 없음, 2022는 본문 값. docs = {보고서 연도: (당기 감가, 당기 무형, 전기 감가, 전기 무형)} (백만원)"""
+        import gzip as _gz, tempfile as _tf
+        from analyzer.collectors import dart_doc as d
+        code = "005930"
+        db.ensure_company(self.conn, code, "삼성전자", "00126380")
+        for y in (2019, 2020, 2021, 2022):                         # 실제처럼 다음 해 보고서에도 전기 열 매출이 있음
+            db.add_observation(self.conn, code, y, "acc_revenue", 1e14, unit="원", basis="CFS", source="DART",
+                               source_ref=f"R{y}", report_year=y, col="당기")
+            if y < 2022:
+                db.add_observation(self.conn, code, y, "acc_revenue", 1e14, unit="원", basis="CFS", source="DART",
+                                   source_ref=f"R{y + 1}", report_year=y + 1, col="전기")
+        db.add_observation(self.conn, code, 2022, "acc_dep", ref_dep, unit="원", basis="CFS", source="DART", source_ref="R2022", report_year=2022, col="당기")
+        db.add_observation(self.conn, code, 2022, "acc_amort", ref_am, unit="원", basis="CFS", source="DART", source_ref="R2022", report_year=2022, col="당기")
+        for y in (2019, 2020, 2021, 2022):
+            pipeline.select_facts(self.conn, code, y, "FY")
+        td = _tf.mkdtemp()
+        for ry, (cd, ca, pd, pa) in docs.items():
+            with _gz.open(os.path.join(td, f"R{ry}.gz"), "wt", encoding="utf-8") as f:
+                f.write(self._doc_xml(f"{cd:,}", f"{ca:,}", f"{pd:,}", f"{pa:,}"))
+        import unittest.mock as _mk
+        ps = [_mk.patch.object(d, "path_for", lambda c, rc: os.path.join(td, f"{rc}.gz")),
+              _mk.patch.object(pipeline, "_report_rcept", lambda conn, c, y, reprt: f"R{y}")]
+        for p in ps:
+            p.start()
+            self.addCleanup(p.stop)
+        P = {"past": [2019, 2020, 2021, 2022]}
+        pipeline.ensure_doc_da(self.conn, code, P, pipeline.Stats(), allow_fetch=False)
+        val = lambda y: (db.current_fact(self.conn, code, y, "acc_dep") or {"value": None})["value"]
+        note = lambda y: db.last_fetch(self.conn, "da_status", f"{code}:{y}")["note"]
+        return val, note
+
+    def test_doc_da_fills_with_checks(self):
+        docs = {2022: (35952098, 3155561, 31285209, 2962152), 2021: (31285209, 2962152, 26966100, 3219500),
+                2020: (27115900, 3219500, 26573816, 3023822), 2019: (26573816, 3023822, 25167112, 1314925)}
+        val, note = self._doc_setup(docs)
+        self.assertEqual(val(2021), 31285209e6)                 # 2022년 보고서 전기 열(가장 최근 보고서) = 2021년 보고서 당기 열
+        self.assertEqual(val(2020), 26966100e6)                 # 2021년 보고서 전기 열(고쳐 실은 숫자, 처음 숫자와 0.6% 차이 → 허용)
+        self.assertEqual(val(2019), 26573816e6)
+        self.assertIn("사업보고서 원문", note(2019))
+        self.assertIn("2022년 비교 원문", note(2019))
+        f = db.current_fact(self.conn, "005930", 2022, "acc_dep")
+        self.assertEqual(f["value"], 35952098e6)                 # 다른 출처가 있는 해는 건드리지 않음
+        self.assertTrue(value5.da_from_doc(self.conn, "005930", 2019))   # O탭 '(원문)' 표시
+        self.assertFalse(value5.da_from_doc(self.conn, "005930", 2022))
+        self.assertIsNone(pipeline._da_other(self.conn, "005930", 2019))  # 원문 값은 다음 검증의 비교 기준으로 쓰지 않음
+        # 다시 실행해도(재계산) 값이 늘거나 바뀌지 않음
+        n = self.conn.execute("SELECT COUNT(*) FROM observations WHERE col='원문주석'").fetchone()[0]
+        pipeline.ensure_doc_da(self.conn, "005930", {"past": [2019, 2020, 2021, 2022]}, pipeline.Stats(), allow_fetch=False)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM observations WHERE col='원문주석'").fetchone()[0], n)
+        self.assertEqual(val(2020), 26966100e6)
+
+    def test_doc_da_refuses_on_mismatch(self):
+        docs = {2022: (30000000, 3155561, 31285209, 2962152), 2021: (31285209, 2962152, 26573816, 3023822)}
+        val, note = self._doc_setup(docs)                         # 검증 연도 원문 33,156억 vs 본문 39,108억 → 15% 차이
+        self.assertIsNone(val(2021))
+        self.assertIn("5% 초과", note(2021))
+        self.assertIn("원문 주석 값을 쓰지 않음", note(2019))
+
+    def test_doc_da_two_reports_disagree(self):
+        docs = {2022: (35952098, 3155561, 31285209, 2962152), 2021: (28000000, 2962152, 26573816, 3023822),
+                2020: (26573816, 3023822, 25167112, 1314925)}
+        val, note = self._doc_setup(docs)
+        self.assertIsNone(val(2021))                              # 2021년 보고서 30,962억 vs 2022년 보고서 전기 열 34,247억
+        self.assertIn("5% 넘게 다름", note(2021))
+        self.assertEqual(val(2020), 26573816e6)                   # 다른 해는 그대로 채움
+        self.assertEqual(val(2019), 25167112e6)                   # 2019년 보고서는 없지만 2020년 보고서 전기 열로 채움
+        self.assertIn("2020년 보고서 전기 열", note(2019))
 
     def test_leverage_grading(self):
         pipeline.analyze("253450", 2026, offline=True, conn=self.conn)
