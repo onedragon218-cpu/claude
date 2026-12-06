@@ -929,18 +929,20 @@ class T(unittest.TestCase):
         n_before = conn.execute("SELECT COUNT(*) FROM facts").fetchone()[0]
         for tab in ("J", "P", "Q", "U"):
             t = research.build(conn, code, P, tab, "테스트 이유 한 줄")
-            for h in ("## 1. 목적", "## 2. 앱이 이미 아는 사실", "## 3. 이 회사가 뽑힌 이유", "## 4. 먼저 확인할 것",
-                      "## 5. 공통 점검", "## 6. 업종 추가 질문", "## 7. 지킬 것", "## 8. 답 형식"):
+            for h in ("## 1. 목적", "## 2. 앱이 이미 아는 사실", "## 3. 이 회사가 뽑힌 이유", "## 4. 투자 논지와 믿음",   # v4(2026-12-06)
+                      "## 5. 먼저 확인할 것", "## 6. 공통 점검", "## 7. 업종 추가 질문", "## 8. 지킬 것", "## 9. 답 형식"):
                 self.assertIn(h, t)
             for a, _ in research.CHECKS:
                 self.assertIn(a, t)
             self.assertIn(research.BREAK[tab][0][:20], t)
             self.assertIn("테스트 이유 한 줄", t)
             self.assertIn(f"{tab}-{code}-", t)                       # 요청 번호
-            self.assertIn("## 9. 이어서 조사할 질문", t); self.assertIn("최대 5개", t); self.assertIn("-2차", t)   # 2026-12-01
+            self.assertIn("3단 판정", t); self.assertIn("신뢰도(공식 공시", t); self.assertIn("필요한 성장 =", t)   # 논지 계산 재료(앱 숫자)
+            self.assertIn("실제 전방 산업 기준 질문 3개", t)
+            self.assertIn("## 10. 이어서 조사할 질문", t); self.assertIn("최대 5개", t); self.assertIn("-2차", t)   # 2026-12-01
         last = research.follow_up_section("P-000000-2026-12-01", "x", "000000", None, round_no=5)
         self.assertIn("최종 정리", " ".join(last)); self.assertNotIn("후속 프롬프트 최대", " ".join(last))
-        self.assertEqual(research.industry("201")[0], "석유정제·화학")
+        self.assertEqual(research.industry("201")[0], "석유정제·화학")   # 업종코드만으론 반도체 소재(20121 산업용 가스)도 화학 → 7절 보정 지시
         self.assertEqual(research.industry("171")[0], "펄프·종이")
         self.assertEqual(research.industry(None)[1], research.GENERIC_INDUSTRY)
         with self.assertRaises(ValueError):
