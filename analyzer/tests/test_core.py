@@ -930,7 +930,7 @@ class T(unittest.TestCase):
         for tab in ("J", "P", "Q", "U"):
             t = research.build(conn, code, P, tab, "테스트 이유 한 줄")
             for h in ("## 1. 목적", "## 2. 앱이 이미 아는 사실", "## 3. 이 회사가 뽑힌 이유", "## 4. 투자 논지와 믿음",   # v4(2026-12-06)
-                      "## 5. 먼저 확인할 것", "## 6. 공통 점검", "## 7. 업종 추가 질문", "## 8. 지킬 것", "## 9. 답 형식"):
+                      "## 5. 먼저 확인할 것", "## 6. 공통 점검", "## 7. 업종 질문", "## 8. 지킬 것", "## 9. 답 형식"):
                 self.assertIn(h, t)
             for a, _ in research.CHECKS:
                 self.assertIn(a, t)
@@ -938,7 +938,8 @@ class T(unittest.TestCase):
             self.assertIn("테스트 이유 한 줄", t)
             self.assertIn(f"{tab}-{code}-", t)                       # 요청 번호
             self.assertIn("3단 판정", t); self.assertIn("신뢰도(공식 공시", t); self.assertIn("필요한 성장 =", t)   # 논지 계산 재료(앱 숫자)
-            self.assertIn("실제 전방 산업 기준 질문 3개", t)
+            self.assertIn("실제 전방 산업 확인", t); self.assertIn("업종 질문 3~5개 만들기", t)   # v4.1: 업종코드 질문 목록 대신 AI가 정함
+            self.assertNotIn("나프타", t)
             self.assertIn("## 10. 이어서 조사할 질문", t); self.assertIn("최대 5개", t); self.assertIn("-2차", t)   # 2026-12-01
         last = research.follow_up_section("P-000000-2026-12-01", "x", "000000", None, round_no=5)
         self.assertIn("최종 정리", " ".join(last)); self.assertNotIn("후속 프롬프트 최대", " ".join(last))
