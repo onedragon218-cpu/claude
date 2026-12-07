@@ -211,7 +211,9 @@ def run(conn, code, P):
         d = _rel(r["mn"], r["mx"])
         if d and d > TOL:
             add(10, "출처 간 불일치", r["fiscal_year"], r["metric"], "WARN",
-                f"보고서·출처별 값 {r['mn']:,.0f} ~ {r['mx']:,.0f} (차이 {d:.1%}, 후속 보고서 재작성 가능)")
+                f"{config.METRIC_NAME.get(r['metric'], r['metric'])}" + (f" {r['period']}" if r["period"] != "FY" else "") +
+                (f" 보고서·출처별 값 {r['mn'] / 1e8:,.0f}억 ~ {r['mx'] / 1e8:,.0f}억" if r["metric"].startswith("acc_") and max(abs(r["mn"]), abs(r["mx"])) >= 1e8
+                 else f" 보고서·출처별 값 {r['mn']:,.0f} ~ {r['mx']:,.0f}") + f" (차이 {d:.1%}, 후속 보고서 재작성 가능)")
     # 13 ROE·ROA를 FnGuide Financial Highlight 실적 값과 맞춰 보기(같은 정의 — 평균 자산·평균 지배자본). 2026-11-25
     for r in conn.execute("SELECT fiscal_year, metric, value FROM observations WHERE stock_code=? AND source='FnGuide' "
                           "AND metric IN ('roa_fnguide','roe_fg_fnguide') AND period='FY'", (code,)):

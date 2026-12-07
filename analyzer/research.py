@@ -765,7 +765,7 @@ def build_v42(conn, code, P, tab="P", why="", today=None):
         hy_bal=((n(h["balance"]) if h["balance"] is not None else
                  f"{fs.MISSING}(재무상태표) · 수동 입력 합 {sum(r['balance_eok'] or 0 for r in h['manual']):,.0f}" if h["manual"] else fs.MISSING)
                 if h["has"] else "0(앱 자료에 없음)"),
-        hy_div=((f"{h['annual']:,.1f}({h['annual_src']})" if h["annual"] is not None else fs.MANUAL) if h["has"] else "0"))
+        hy_div=((f"{h['annual']:,.1f}" if h["annual"] is not None else fs.MANUAL) if h["has"] else "0"))   # 근거는 자료 1 '기준 자료 — 신종자본증권'에
     crit = _criteria_block(d["criteria"])
     data = (["## 자료 1. 앱이 이미 아는 사실 (기존 2절 · 다시 찾지 않아도 됨 · 다르면 검증표에 적을 것)"] + k["lines"] +
             ["", "## 자료 2. 이 회사가 뽑힌 이유 (기존 3절)", f"- 화면 {TABS[tab]}: {why or '(화면에서 이유를 받지 못함)'}"])

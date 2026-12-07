@@ -226,7 +226,9 @@ def nd_lines(c):
          f"- **A**(차입금·사채 − 현금성자산) = {_n(nd['debt_ex_lease'])} − {_n(nd['cash_only'])} = **{_n(nd['A'])}억**",
          f"- **B**(A − 단기금융자산) = " + (f"{_n(nd['A'])} − {_n(nd['stfin'])} = **{_n(nd['B'])}억**" if nd["B"] is not None
                                           else f"{MISSING}(단기금융자산 줄을 못 읽음 — [갱신] 뒤 다시 확인)"),
-         f"- **C**(앱이 다른 화면에 쓰는 값, 리스 포함) = 차입금 {_n(nd['app_debt'])}억(리스 포함) − 현금 {_n(nd['app_cash'])}억 = **{_n(nd['C'])}억**"]
+         f"- **C**(앱이 다른 화면에 쓰는 값, 리스 포함) = 차입금 {_n(nd['app_debt'])}억"
+         + ("(리스 포함)" if nd["lease_found"] else f"(리스 {MISSING} — 리스부채 줄을 못 찾아 더하지 못함)")
+         + f" − 현금 {_n(nd['app_cash'])}억 = **{_n(nd['C'])}억**"]
     if nd["B"] is not None and nd["C"] is not None:
         gap = nd["C"] - nd["B"]
         cash_gap = (nd["cash_only"] or 0) + (nd["stfin"] or 0) - (nd["app_cash"] or 0)
