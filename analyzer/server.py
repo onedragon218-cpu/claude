@@ -281,11 +281,21 @@ class H(BaseHTTPRequestHandler):
                 # J·P·Q·U탭 [조사 프롬프트]: 매수 판단 조사 요청 글(읽기만, 2026-11-27)
                 from . import research
                 code = (q.get("code") or [""])[0].strip().upper()
+                ver = (q.get("ver") or ["v4.2"])[0]          # 2026-12-07: v4.2 기본, v4.1은 선택으로 남김
+                args = (conn, code, config.periods(by), (q.get("tab") or ["P"])[0], (q.get("why") or [""])[0])
                 try:
-                    text = research.build(conn, code, config.periods(by), (q.get("tab") or ["P"])[0], (q.get("why") or [""])[0])
+                    if ver == "v4.1":
+                        text = research.build(*args)
+                        return self._send(200, json.dumps({"version": research.VERSION, "parts": [{"key": "all", "title": "조사 요청(v4.1)", "text": text}],
+                                                           "text": text, "chars": len(text)}, ensure_ascii=False), "application/json")
+                    r = research.build_v42(*args)
                 except ValueError as e:
                     return self._send(200, json.dumps({"error": str(e)}, ensure_ascii=False), "application/json")
-                return self._send(200, json.dumps({"text": text, "chars": len(text)}, ensure_ascii=False), "application/json")
+                r["hybrid"] = db.hybrid_list(conn, code)
+                return self._send(200, json.dumps(r, ensure_ascii=False), "application/json")
+            if u.path == "/api/hybrid":
+                code = (q.get("code") or [""])[0].strip().upper()
+                return self._send(200, json.dumps({"rows": db.hybrid_list(conn, code)}, ensure_ascii=False), "application/json")
             if u.path == "/api/company_status":
                 # A탭: 회사마다 공시·뉴스·컨센서스 받은 때(수집이 도는 동안 화면을 새로 고치지 않아도 칸이 바뀌게)
                 from . import collectlock
@@ -360,6 +370,31 @@ class H(BaseHTTPRequestHandler):
             added = universe.add([(c, nm) for c, nm in items])
             return self._send(200, json.dumps({"added": added, "total": len(universe.load())}, ensure_ascii=False),
                               "application/json")
+        if u.path == "/api/hybrid":
+            # 신종자본증권 수동 입력표(2026-12-07 v4.2): 저장·고침·삭제(PC에서만). 삭제는 화면에서 한 번 더 묻고 보냄
+            from . import lan
+            n = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(n).decode("utf-8") if 0 < n < 100_000 else "{}"
+            if not lan.is_local(self.client_address[0]):
+                return self._send(403, json.dumps({"error": "PC에서만 할 수 있습니다"}, ensure_ascii=False), "application/json")
+            try:
+                d = json.loads(raw or "{}")
+            except ValueError as e:
+                return self._send(200, json.dumps({"error": f"JSON을 읽지 못했습니다: {e}"}, ensure_ascii=False), "application/json")
+            code = str(d.get("code") or "").strip().upper()
+            if not (code.isalnum() and len(code) == 6):
+                return self._send(400, json.dumps({"error": "종목코드 오류"}, ensure_ascii=False), "application/json")
+            conn = db.connect()
+            try:
+                if d.get("action") == "delete":
+                    db.hybrid_delete(conn, code, d.get("id"))
+                else:
+                    db.hybrid_save(conn, code, d.get("row") or {}, d.get("id"))
+                return self._send(200, json.dumps({"rows": db.hybrid_list(conn, code)}, ensure_ascii=False), "application/json")
+            except (ValueError, TypeError) as e:
+                return self._send(200, json.dumps({"error": str(e)}, ensure_ascii=False), "application/json")
+            finally:
+                conn.close()
         if u.path in ("/api/nodes/link", "/api/nodes/review"):
             # 화면 R: 사업부 ↔ 노드 직접 연결 · Claude 검토 결과 넣기(PC에서만)
             from . import lan, nodeview

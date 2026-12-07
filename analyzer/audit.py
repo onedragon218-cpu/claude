@@ -21,7 +21,7 @@ CHECKS = [
     ("A2", "자산 = 부채 + 자본", "확인", "자산총계와 부채총계 + 자본총계의 차이가 자산의 0.5% 이내인가"),
     ("A3", "지배 + 비지배 = 당기순이익", "확인", "지배순이익 + 비지배지분 순이익이 당기순이익과 같은가(0.5% 또는 1억 이내)"),
     ("A4", "순이익·EPS 부호", "확인", "지배순이익과 기본 EPS의 부호가 같은가(다르면 앱은 '자료 충돌'로 판정에서 뺌)"),
-    ("A5", "순이익 ÷ EPS ≈ 주식 수", "확인", "지배순이익 ÷ EPS(가중평균 주식 수)가 연말 유통주식 수와 10% 넘게 다른가(주식 수가 그해 크게 바뀐 회사는 정상일 수 있음)"),
+    ("A5", "순이익 ÷ EPS ≈ 주식 수", "확인", "(지배순이익 − 신종자본증권 배당) ÷ EPS(가중평균 주식 수)가 연말 유통주식 수와 10% 넘게 다른가(주식 수가 그해 크게 바뀐 회사는 정상일 수 있음)"),
     ("A6", "DART 실적 vs WiseReport 실적", "확인", "같은 해 매출(1% 초과)·영업이익(3% 그리고 5억 초과) 차이"),
     ("A7", "앱 ROE·ROA vs FnGuide 실적", "확인", "같은 해 ROE·ROA 차이 0.5%p 초과(정의가 조금 다를 수 있음)"),
     ("B1", "저장된 계산값 = 지금 계산식", "오류", "영업이익률·ROE·ROA·부채비율·EPS·BPS·시가총액을 저장된 원본으로 다시 계산해 저장값과 비교(상대 0.01% 이내)"),
@@ -110,10 +110,11 @@ def run(conn, P=None, progress=None):
                 if sh and eps and y not in conflict and abs(eps) >= 100:
                     checked["A5"] += 1
                     f = (fac.get(y) or (1.0,))[0]
-                    imp = nio / eps
+                    hy = v(y, "acc_hybrid_dist") or 0        # 신종자본증권 이익분배금은 보통주 몫이 아님(2026-12-07 v4.2 A2)
+                    imp = (nio - hy) / eps
                     base = sh / f if f < 0.999 and not pipeline.eps_needs_adjust(nio, eps, sh, f) else sh
                     if _rel(imp, base) > 0.10:
-                        hit("A5", code, f"{y} 순이익 ÷ EPS {imp:,.0f}주 vs 유통주식 {base:,.0f}주({_rel(imp, base):.0%} 차이)")
+                        hit("A5", code, f"{y} {'(순이익 − 신종자본증권 배당)' if hy else '순이익'} ÷ EPS {imp:,.0f}주 vs 유통주식 {base:,.0f}주({_rel(imp, base):.0%} 차이)")
             # B1·B2 다시 계산
             rev, op = v(y, "acc_revenue"), v(y, "acc_op")
             eqo, peqo = v(y, "acc_eq_owner"), v(y - 1, "acc_eq_owner")

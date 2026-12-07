@@ -86,8 +86,36 @@ def run(conn, code, P):
     real_issues = [f"{r['ev_date']} {r['kind']}" for r in conn.execute(
         "SELECT ev_date, kind FROM capital_events WHERE stock_code=? AND qty>0 ORDER BY ev_date", (code,))
         if not _pl.ADJ_KIND.search(r["kind"] or "") and not _pl.NO_ADJ_KIND.search(r["kind"] or "")]
-    implied = {y: v(y, "acc_ni_owner") / v(y, "acc_eps_basic") for y in past
+    # 2026-12-07 v4.2 A2: 보통주 EPS의 분자 = 지배순이익 − 신종자본증권 이익분배금(자본변동표). 빼지 않으면 신종자본증권이 큰 회사는
+    # 주식 수가 부풀려 보여 오탐(코오롱인더 2025: 383억 ÷ 225원 = 1.7억 주). 자본변동표 값이 없으면 수동 입력표(잔액 × 표면금리)로 대신함
+    hyb, hyb_src = {}, {}
+    man = db.hybrid_list(conn, code)
+    for y in past:
+        a = v(y, "acc_hybrid_dist")
+        if a:
+            hyb[y], hyb_src[y] = a, "자본변동표"
+        elif man:
+            m = sum(r["balance_eok"] * r["coupon_pct"] / 100 * 1e8 for r in man
+                    if r["coupon_pct"] is not None and r["balance_eok"] is not None and (r["issue_date"] or "0000")[:4] <= str(y))
+            if m:
+                hyb[y], hyb_src[y] = m, "수동 입력표(잔액×표면금리)"
+    implied = {y: (v(y, "acc_ni_owner") - hyb.get(y, 0)) / v(y, "acc_eps_basic") for y in past
                if v(y, "acc_ni_owner") is not None and v(y, "acc_eps_basic") and y not in conflict}
+
+    def causes(y):
+        """경고 문구의 원인 후보(앱이 아는 사실을 붙임)"""
+        c = []
+        ev = [e for e in real_issues if e[:4] in (str(y), str(y + 1))]
+        c.append("주식 수 변동(합병·증자·전환)" + (f": {'; '.join(ev[:2])}" if ev else ""))
+        if hyb.get(y):
+            c.append(f"신종자본증권 배당 — {hyb[y] / 1e8:,.1f}억을 이미 뺐음({hyb_src[y]})")
+        elif v(y, "acc_hybrid"):
+            c.append(f"신종자본증권 배당 — 잔액 {v(y, 'acc_hybrid') / 1e8:,.0f}억이 있는데 이익분배금을 못 읽음(빼지 못함)")
+        else:
+            c.append("신종자본증권 배당(앱 자료에는 없음)")
+        c.append("우선주" + (f" {v(y, 'shares_pref'):,.0f}주(우선주 몫 배당 차이)" if v(y, "shares_pref") else "(앱 자료에는 없음)"))
+        c.append("일회성 손익·중단영업")
+        return "원인 후보: " + " / ".join(c)
     for y, (f, _w) in fac.items():          # 무상증자·분할 전 해: 옛 주식 수 기준 EPS면 지금 주식 수 기준으로 바꿔 비교(주식 수 경고가 증자 탓이면 안 뜨게)
         if y in implied and _pl.eps_needs_adjust(v(y, "acc_ni_owner"), v(y, "acc_eps_basic"), _pl.shares_for_bps(fm, y), f):
             implied[y] = implied[y] / f
@@ -100,7 +128,8 @@ def run(conn, code, P):
         if sh:
             d = _rel(imp, sh)
             if d > 0.03:
-                add(2, "EPS-순이익 관계", y, "eps", "WARN", f"순이익/EPS={imp:,.0f}주, 유통주식수 {sh:,.0f}주(차이 {d:.1%})")
+                lab = "(순이익−신종자본증권 배당)/EPS" if hyb.get(y) else "순이익/EPS"
+                add(2, "EPS-순이익 관계", y, "eps", "WARN", f"{lab}={imp:,.0f}주, 유통주식수 {sh:,.0f}주(차이 {d:.1%}) · {causes(y)}")
     if implied:
         med = statistics.median(implied.values())
         for y, imp in implied.items():
@@ -113,7 +142,7 @@ def run(conn, code, P):
                         f"({'; '.join(later[:2])})로 생긴 차이라 정상")
                 else:
                     add(2, "EPS-순이익 관계", y, "eps", "WARN",
-                        f"순이익/EPS={imp:,.0f}주, 기간 중앙값 {med:,.0f}주와 {d:.1%} 차이(주식 수 변동·우선주·일회성 확인)")
+                        f"{'(순이익−신종자본증권 배당)/EPS' if hyb.get(y) else '순이익/EPS'}={imp:,.0f}주, 기간 중앙값 {med:,.0f}주와 {d:.1%} 차이 · {causes(y)}")
     if not any(v(y, "shares_common") for y in past):
         add(2, "EPS-순이익 관계", None, "eps", "INFO", "공식 주식 수 미확보 → DART 주식총수 현황 수집 후 정밀 대조")
     # 3 BPS
@@ -145,6 +174,9 @@ def run(conn, code, P):
             add(6, "시가총액=주가×주식수", y, "market_cap", "MISSING", "주가 또는 주식 수 없음")
         elif "역산" in (r["status_note"] or ""):
             add(6, "시가총액=주가×주식수", y, "market_cap", "WARN", "공식 주식 수 없이 역산 주식수 사용(주의)")
+    r = db.current_fact(conn, code, P["current"], "market_cap", "ASOF")    # 지금 시가총액(v4.2 A1): 대체 경로면 경고
+    if r is not None and r["value"] is not None and "주의" in (r["status_note"] or ""):
+        add(6, "시가총액=주가×주식수", P["current"], "market_cap", "WARN", "지금 시가총액: " + (r["status_note"] or "")[:200])
     # 7 정정 공시
     for d in conn.execute("SELECT * FROM disclosures WHERE stock_code=? AND is_correction=1", (code,)):
         add(7, "정정 공시", d["report_year"], None, "WARN", f"{d['report_nm']} ({d['rcept_no']})")
@@ -191,6 +223,13 @@ def run(conn, code, P):
         if gap > 0.3:            # 검사 표에는 문제만 남김(맞으면 기록 없음)
             add(13, "ROE·ROA FnGuide 대조", r["fiscal_year"], m, "WARN",
                 f"{config.METRIC_NAME[m]} 앱 계산 {mine:.2f}% · FnGuide {r['value']:.2f}% (차이 {gap:.2f}%p — 연결/별도·자본 정의 차이 확인)")
+    # 14 사업부 비중 급변(2026-12-07 v4.2 A9): 0%가 되거나 10%p 넘게 바뀌면 재분류 가능성(사업 정리로 오독하지 않게)
+    try:
+        from . import factsheet
+        for msg in factsheet.segment_jumps(conn, code):
+            add(14, "사업부 비중 급변", None, None, "WARN", msg)
+    except Exception:          # noqa: BLE001 — 보조 점검이라 실패해도 다른 검증은 유지
+        pass
     conn.commit()
     summary = {}
     for o in out:

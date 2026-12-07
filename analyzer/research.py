@@ -472,10 +472,8 @@ def _hanjang(conn, code):
     return L
 
 
-def build(conn, code, P, tab="P", why="", today=None):
-    """조사 프롬프트 글(마크다운). why = 화면이 보낸 '이 탭에서 뽑힌 이유' 한두 줄(화면 설정에 따라 달라서 화면이 만든다)"""
-    today = today or dt.date.today()
-    tab = tab if tab in TABS else "P"
+def _known(conn, code, P, today, x=None):
+    """2절 '앱이 이미 아는 사실' 본문(v4.1·v4.2 공통). x = v4.2 추가 자료(dict) — None이면 v4.1과 글자 하나 다르지 않게 만든다"""
     c = conn.execute("SELECT name, induty_code FROM companies WHERE stock_code=?", (code,)).fetchone()
     if not c:
         raise ValueError(f"DB에 없는 회사: {code}")
@@ -490,25 +488,26 @@ def build(conn, code, P, tab="P", why="", today=None):
     fin, part = _financials(conn, code, cy)
     s6 = (today - dt.timedelta(days=183)).isoformat()
     s3 = (today - dt.timedelta(days=92)).isoformat()
-    why = " ".join(str(why or "").split())[:1500]
     surv, nd = _survival(conn, code, P)
     flags = consensus_flags(conn, code, P, nd)
     rem = _remaining(conn, code, P)
-
-    L = [f"# 매수 판단 조사 요청 — {name}({code})", "",
-         f"요청 번호: {tab}-{code}-{today.isoformat()} · {VERSION} · 만든 곳: 재무분석 앱 화면 {TABS[tab]}", "",
-         "## 1. 목적",
-         f"{name}을(를) 매수할지 판단할 재료를 조사해 주세요. 이 회사는 제 분석 앱의 숫자 규칙으로 뽑힌 후보입니다. "
-         "회사 소개보다 **앱이 이 회사를 고른 근거가 맞는지 검증하고, 반대 근거를 먼저 찾는 것**이 목적입니다. "
-         "매수·매도 추천이 아니라 판단 재료를 원합니다.", "",
-         "## 2. 앱이 이미 아는 사실 (다시 찾지 않아도 됨 · 다르면 알려 주세요)",
-         "### 생존·빚 (먼저 확인)"] + surv + [
-         "", f"- 업종: {ind_label} (업종코드 {ind or '–'})",
-         f"- 사업부 구성: {_segments(conn, code)}", "",
-         "### 최근 실적 (DART 사업보고서, 연결 기준 우선, 나중에 고쳐 실은 숫자 · EPS·BPS는 지금 주식 수 기준, 금액 억원)"] + fin + ([f"- {part}"] if part else []) + ([rem] if rem else []) + [
-         "", "### 컨센서스 (증권사 평균, 원래 값 · [ ] 안은 앱 보정값)"] + _consensus(conn, code, P)
+    seg = f"- 사업부 구성: {_segments(conn, code)}"
+    L = ["### 생존·빚 (먼저 확인)"] + surv
+    if x:
+        L += ["", "### 기준 자료 — 주식 수 (앱 계산의 기준 · v4.2)"] + x["shares"]
+        L += ["", "### 기준 자료 — 순차입금 세 가지와 만기"] + x["nd"] + [x["maturity"]]
+        L += ["", "### 기준 자료 — 수익성·빚 지표(연간과 최근 12개월)"] + x["lev"]
+        L += ["", "### 기준 자료 — 신종자본증권"] + x["hybrid"] + x["eps"]
+    L += ["", f"- 업종: {ind_label} (업종코드 {ind or '–'})", seg]
+    if x and x["seg_jumps"]:
+        L += [f"  - ⚠ {m}" for m in x["seg_jumps"]]
+    L += ["", "### 최근 실적 (DART 사업보고서, 연결 기준 우선, 나중에 고쳐 실은 숫자 · EPS·BPS는 지금 주식 수 기준, 금액 억원)"] + fin + \
+        ([f"- {part}"] if part else []) + ([rem] if rem else []) + [
+        "", "### 컨센서스 (증권사 평균, 원래 값 · [ ] 안은 앱 보정값)"] + _consensus(conn, code, P)
+    if x and x["fair"]:
+        L += ["", "### 조정 적정가 (신종자본증권 배당 차감 · 판정 기준 3번째 줄의 계산)"] + x["fair"]
     if flags:
-        L += ["", "### 컨센서스 경고"] + [f"- ⚠ {x}" for x in flags]
+        L += ["", "### 컨센서스 경고"] + [f"- ⚠ {f}" for f in flags]
     pe = _peer(conn, code, P)
     if pe:
         L += ["", f"### 업종 안 위치", f"- {pe}"]
@@ -526,6 +525,25 @@ def build(conn, code, P, tab="P", why="", today=None):
     L += ["", "### 주가 (숫자를 먼저 보고 가격은 마지막에)",
           f"- 주가: {_n(price)}원" + (f" ({str(pr_row['as_of'] or pr_row['collected_at'] or '')[:10]} 기준)" if pr_row else "") +
           (f" · 시가총액 {_n(mcap)}억원" if mcap else "")]
+    return {"name": name, "ind": ind, "ind_label": ind_label, "lines": L}
+
+
+def build(conn, code, P, tab="P", why="", today=None):
+    """조사 프롬프트 글 v4.1(마크다운). why = 화면이 보낸 '이 탭에서 뽑힌 이유' 한두 줄(화면 설정에 따라 달라서 화면이 만든다).
+    2026-12-07: v4.2(build_v42)가 기본값이 됐고, 이 함수는 버전 선택 'v4.1'로 그대로 남김"""
+    today = today or dt.date.today()
+    tab = tab if tab in TABS else "P"
+    k = _known(conn, code, P, today)
+    name, ind, ind_label = k["name"], k["ind"], k["ind_label"]
+    why = " ".join(str(why or "").split())[:1500]
+
+    L = [f"# 매수 판단 조사 요청 — {name}({code})", "",
+         f"요청 번호: {tab}-{code}-{today.isoformat()} · {VERSION} · 만든 곳: 재무분석 앱 화면 {TABS[tab]}", "",
+         "## 1. 목적",
+         f"{name}을(를) 매수할지 판단할 재료를 조사해 주세요. 이 회사는 제 분석 앱의 숫자 규칙으로 뽑힌 후보입니다. "
+         "회사 소개보다 **앱이 이 회사를 고른 근거가 맞는지 검증하고, 반대 근거를 먼저 찾는 것**이 목적입니다. "
+         "매수·매도 추천이 아니라 판단 재료를 원합니다.", "",
+         "## 2. 앱이 이미 아는 사실 (다시 찾지 않아도 됨 · 다르면 알려 주세요)"] + k["lines"]
     L += ["", "## 3. 이 회사가 뽑힌 이유", f"- 화면 {TABS[tab]}: {why or '(화면에서 이유를 받지 못함)'}", "",
           "## 4. 투자 논지와 믿음 (가장 먼저 · 아래 5~7절 조사는 이 문장을 검증하는 데 맞출 것)",
           "1) **왜 사는가 — 사업 기준 한 문장**: \"무엇 때문에(동인) 언제까지 어떤 숫자(매출·영업이익)가 된다\". "
@@ -596,3 +614,164 @@ def follow_up_section(req_no, name, code, today, round_no=1):
         "9) 후속 프롬프트는 하나씩 **코드 상자(```)** 안에 넣어 한 번에 복사되게.",
     ]
     return L
+
+
+# ================================================================ v4.2 (2026-12-07 사용자 승인 1단계)
+# 구조: 조사(역할 3개) → 대조 → 후속. 템플릿 문구는 사용자 명세(B3) 그대로 쓰고 [ ] 부분만 앱이 채움.
+# 번호가 겹치지 않게 앱 자료 절 이름만 '자료 1·2'로 바꿈(기존 2절·3절 내용 그대로 + A 수정 자료).
+VERSION42 = "조사양식 v4.2"
+VERSIONS = ("v4.2", "v4.1")
+ROLES = (("num", "숫자검증", "숫자 검증"), ("biz", "사업산업", "사업·산업"), ("mkt", "시장일정", "시장·일정"))
+
+COMMON_HEAD = """───── 공통 머리말 시작 ─────
+## 0. 답 첫 줄에 적을 것
+- 도구 상태: 웹 검색 [가능/불가], DART 원문 열람 [가능/불가]
+- 하나라도 불가하면: 아래 데이터를 다시 정리하지 말고, '확인 못함' 목록과 확인할 문서만 적고 끝낼 것.
+
+## 1. 기준 고정 (모든 계산에 사용 · 다르게 쓰면 이유를 적을 것)
+- 주가: {price}원
+- 주식 수: 보통주 {common}주 · 우선주 {pref}주 · 자사주 {treasury}주 ({shares_asof})
+- 분기 실적: 중단사업 재분류 후 기준. 분기 합이 누적값과 맞는지 검산할 것.
+- 순차입금: A(현금성자산 차감) {nd_a}억 / B(단기금융자산까지 차감) {nd_b}억
+- 신종자본증권: 잔액 {hy_bal}억 · 연 배당 {hy_div}억 → 부채로 볼 때와 자본으로 볼 때를 둘 다 계산
+- 수익성·빚 지표: 연간과 최근 12개월을 둘 다
+
+## 2. 답 순서
+1) 앱 숫자 검증표 (가장 먼저)
+   항목 | 앱 값 | 확인 값 | 차이 | 원인 | 출처(접수번호·URL·날짜) | 맞는 쪽 | 확신
+2) 앱에 없는 새 사실 — 결론에 영향이 큰 순서로 최대 10개
+3) 투자 논지 한 문장 + 필요 성장률 두 가지(마지막 연간 대비 / 올해 예상 대비, 계산식 포함)
+4) 매수 쪽 가장 강한 논리 3개와 반대 쪽 가장 강한 논리 3개 — 같은 깊이로
+5) 아래 '판정 기준' 적용 결과 — 기준을 바꾸지 말 것. 기준이 부적절하다고 보면 원래 결과를 먼저 적고 의견을 따로 적을 것
+6) 사실 장부 (형식 고정)
+   ID | 항목 | 값 | 기준일 | 기준(연결/별도·재분류 전후) | 출처 종류 | 접수번호·URL | 확신
+7) 확인 못함 목록 — 결론 영향이 큰 순서로
+
+## 3. 규칙
+- 출처 종류는 원문 공시 / IR / 회사 발언 / 증권사 / 언론 / 커뮤니티 / 앱 / 추론 중 하나. 앱 데이터를 '공시'로 적지 말 것.
+- '추론'에는 확신 '높음'을 붙이지 말 것.
+- 원문을 확인하지 않은 항목에는 올림·내림 판정을 하지 말고 '판정 보류'로 적을 것.
+- 사실과 의견(전망)을 구분하고, 정책·규제는 현재 단계(발의/통과/시행일)를 적을 것.
+- 후속 프롬프트는 쓰지 말 것(대조 단계에서 만든다).
+- 리서치 참고자료이며 투자자문이 아님.
+───── 공통 머리말 끝 ─────"""
+
+ROLE_TEXT = {
+    "num": """───── 역할 모듈: 숫자 검증 ─────
+[역할: 숫자 검증] 앱 공식 재계산(ROE×BPS÷10 = EPS×10과 같음), BPS 구성(신종자본증권·기타포괄이익·금융자산 평가),
+주식 수, 현금흐름과 차입금 만기, 앱 검증 경고의 원인을 집중 확인할 것.
+───── 끝 ─────""",
+    "biz": """───── 역할 모듈: 사업·산업 ─────
+[역할: 사업·산업] 사업부별 분기 손익, 주력 제품의 가동률·판가·원가, 경쟁사 증설·감산 일정,
+최근 실적발표의 회사 발언(날짜), 고객사·전방 산업 수요를 집중 확인할 것.
+사업보고서 'II. 사업의 내용'으로 실제 전방 산업을 확인하고(공시 업종코드 {ind}와 다르면 다르다고 적을 것),
+이익을 좌우하는 변수를 묻는 업종 질문 3개를 직접 만들어 답할 것.
+───── 끝 ─────""",
+    "mkt": """───── 역할 모듈: 시장·일정 ─────
+[역할: 시장·일정] 최근 3개월 증권사 목표가·추정 변경(날짜·이유), 수급(외국인·기관·공매도·거래대금),
+조회공시·사업재편 진행 단계, 정책·규제의 현재 단계(통과/시행일), 다음 공시·배당·주총 일정을 집중 확인할 것.
+───── 끝 ─────""",
+}
+
+FOLLOW_TEMPLATE = """───── 후속 템플릿 시작 ─────
+요청 번호: {tab}-{code}-{date}-[차수]
+대상: {name}({code}) · 기준일 {date} · 역할: [ ]
+다시 확인할 장부 줄 (답하기 전에 원문으로 확인할 것):
+- [ID] [항목: 값 (출처)]
+- [ID] ...
+질문: [하나]
+판정 기준: [ ]이면 검토 계속, [ ]이면 제외 쪽
+답 형식: ① 장부 재확인 결과 ② 질문의 답(계산식 포함) ③ 장부에 더하거나 고칠 줄(장부 형식) ④ 기준 적용 결과
+───── 후속 템플릿 끝 ─────"""
+
+COMPARE_TEMPLATE = """───── 대조 프롬프트 시작 ─────
+# 조사 결과 대조 — {name}({code}) · 기준일 {date}
+요청 번호: {tab}-{code}-{date}-대조 · {ver}
+아래에 역할이 다른 조사 답변 3개를 붙입니다. 새 조사보다 대조가 목적입니다.
+
+1) 통합 사실 장부: ID | 항목 | 값 | 기준일 | 기준 | 출처 | 어느 답에서 | 확신
+2) 충돌 목록: 항목 | 답별 값 | 원인(기준 시점·정의·재분류·오류) | 맞는 쪽 | 확신. 판정이 안 되면 '원문 확인 필요'와 확인할 문서.
+3) 오류 목록: 출처 없는 단정, 앱 데이터를 공시로 적은 곳, 원문 확인 없이 내린 판정, 기준 변경.
+4) 판정 기준 적용표: 기준 | 값 | 결과 | 근거 ID
+5) 결론: 검토 계속 / 보류-일정 대기(재검토 날짜) / 보류-정보 부족 / 제외 중 하나와 이유 3줄
+6) 후속 질문 최대 3개:
+   - 충돌 목록과 '확인 못함' 중 결론을 바꿀 가능성이 큰 것만
+   - 이미 어느 답에서 확인된 질문은 금지
+   - 질문마다 맡길 역할(숫자 검증/사업·산업/시장·일정)과 판정 기준을 적을 것
+   - 질문마다 다시 확인할 장부 ID를 적을 것
+   - 결론을 바꿀 질문이 없으면 '추가 조사 불필요 — 이유'만 적을 것
+   - 코드 상자에 하나씩, 아래 후속 템플릿 형식으로
+검색이 가능하면 충돌을 해소하는 데만 쓰고, 그렇게 했다고 표시할 것.
+
+[후속 템플릿]
+{follow}
+
+[판정 기준]
+{criteria}
+
+[답변 1]
+
+[답변 2]
+
+[답변 3]
+───── 대조 프롬프트 끝 ─────"""
+
+
+def v42_data(conn, code, P):
+    """v4.2 기준 자료(factsheet) — 요청문과 화면이 같은 값을 씀"""
+    from . import factsheet as fs
+    c = fs.Ctx(conn, code, P)
+    s, h, t = fs.shares(c), fs.hybrid(c), fs.ttm(c)
+    nd = fs.net_debt(c)
+    cr = fs.criteria(c, s, h, t)
+    return {"ctx": c, "shares": s, "hybrid": h, "ttm": t, "nd": nd, "criteria": cr,
+            "x": {"shares": fs.shares_lines(s), "nd": fs.nd_lines(c), "maturity": fs.maturity_line(fs.maturity(c)),
+                  "lev": fs.leverage_lines(c, t), "hybrid": fs.hybrid_lines(h, conn, code), "eps": fs.eps_check_lines(c, h),
+                  "seg_jumps": fs.segment_jumps(conn, code), "fair": fs.fair_lines(cr, s, h)}}
+
+
+def _criteria_block(cr):
+    return "\n".join(["───── 판정 기준 시작 ─────", "## 판정 기준 (앱 제공 · 바꾸지 말 것)"] + cr["lines"] + ["───── 판정 기준 끝 ─────"])
+
+
+def build_v42(conn, code, P, tab="P", why="", today=None):
+    """반환: dict(version, parts=[{key, title, text}]) — 역할 3개 요청문 · 대조 프롬프트 · 후속 템플릿(각각 복사 버튼)"""
+    from . import factsheet as fs
+    today = today or dt.date.today()
+    tab = tab if tab in TABS else "P"
+    d = v42_data(conn, code, P)
+    k = _known(conn, code, P, today, d["x"])
+    name, ind, ind_label = k["name"], k["ind"], k["ind_label"]
+    why = " ".join(str(why or "").split())[:1500]
+    s, h, nd = d["shares"], d["hybrid"], d["nd"]
+    n = lambda v: fs.MISSING if v is None else f"{v:,.0f}"
+    head = COMMON_HEAD.format(
+        price=(f"{s['price_asof']} 종가 {s['price']:,.0f}" if s["price"] is not None else fs.MISSING),
+        common=n(s["common"]), pref=n(s["pref"] or 0 if s["common"] else None),
+        treasury=(f"{(s['treasury_common'] or 0) + (s['treasury_pref'] or 0):,.0f}(보통 {s['treasury_common'] or 0:,.0f} · 우선 {s['treasury_pref'] or 0:,.0f})"
+                  if s["common"] else fs.MISSING),
+        shares_asof=(f"{s['label']} · DART 주식의 총수 현황" if s["common"] else "주식 수 자료 없음"),
+        nd_a=n(nd["A"] if nd else None), nd_b=n(nd["B"] if nd else None),
+        hy_bal=((n(h["balance"]) if h["balance"] is not None else
+                 f"{fs.MISSING}(재무상태표) · 수동 입력 합 {sum(r['balance_eok'] or 0 for r in h['manual']):,.0f}" if h["manual"] else fs.MISSING)
+                if h["has"] else "0(앱 자료에 없음)"),
+        hy_div=((f"{h['annual']:,.1f}({h['annual_src']})" if h["annual"] is not None else fs.MANUAL) if h["has"] else "0"))
+    crit = _criteria_block(d["criteria"])
+    data = (["## 자료 1. 앱이 이미 아는 사실 (기존 2절 · 다시 찾지 않아도 됨 · 다르면 검증표에 적을 것)"] + k["lines"] +
+            ["", "## 자료 2. 이 회사가 뽑힌 이유 (기존 3절)", f"- 화면 {TABS[tab]}: {why or '(화면에서 이유를 받지 못함)'}"])
+    date = today.isoformat()
+    parts = []
+    for key, tag, label in ROLES:
+        role = ROLE_TEXT[key].format(ind=f"{ind_label}·{ind or '–'}")
+        L = [f"# 매수 판단 조사 요청 — {name}({code}) · 역할: {label}", "",
+             f"요청 번호: {tab}-{code}-{date}-{tag} · {VERSION42} · 만든 곳: 재무분석 앱 화면 {TABS[tab]}", "",
+             head, ""] + data + ["", crit, "", role, "",
+                                 "(이 글은 재무분석 앱이 만든 조사 요청입니다 · 숫자 기준일은 각 줄에 적힘 · 리서치 참고자료이며 투자자문이 아님)"]
+        parts.append({"key": key, "title": f"조사 ①~③ — {label}", "text": "\n".join(L)})
+    follow = FOLLOW_TEMPLATE.format(tab=tab, code=code, date=date, name=name)
+    parts.append({"key": "cmp", "title": "대조 프롬프트",
+                  "text": COMPARE_TEMPLATE.format(name=name, code=code, date=date, tab=tab, ver=VERSION42, follow=follow, criteria=crit)})
+    parts.append({"key": "fol", "title": "후속 템플릿", "text": follow})
+    for i, (key, tag, label) in enumerate(ROLES):
+        parts[i]["title"] = f"조사 {'①②③'[i]} {label}"
+    return {"version": VERSION42, "parts": parts}

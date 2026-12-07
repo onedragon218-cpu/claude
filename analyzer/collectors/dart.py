@@ -59,6 +59,12 @@ MAP.update({
     "acc_da_total": (("CF",), ["ifrs-full_AdjustmentsForDepreciationAndAmortisationExpense"], ["감가상각비및무형자산상각비", "감가상각비와상각비"]),
     "acc_fx": (("CF",), ["ifrs-full_EffectOfExchangeRateChangesOnCashAndCashEquivalents"],
                ["현금및현금성자산에대한환율변동효과", "외화표시현금및현금성자산의환율변동효과", "현금및현금성자산의환율변동효과"]),
+    # 신종자본증권(2026-12-07 v4.2 A2·A6): 지배기업 자본으로 분류된 잔액(재무상태표)과 이익분배금(현금흐름표 지급액).
+    # 자본변동표의 이익분배금(결의액, EPS 계산에서 빼는 금액)은 acc_hybrid_dist — 구성요소 줄이 여러 개라 _hybrid_dist로 따로 고름
+    "acc_hybrid": (("BS",), ["dart_HybridBonds"], ["신종자본증권", "영구채", "신종자본증권(영구채)"]),
+    "acc_hybrid_paid": (("CF",), ["dart_InterestPaidToHybridBond"], ["신종자본증권이익분배금", "신종자본증권이자지급", "신종자본증권배당금지급",
+                                                                      "신종자본증권분배금지급", "신종자본증권이자의지급", "영구채이자지급"]),
+    "acc_hybrid_dist": (("SCE",), ["dart_InterestExpenseForHybridBond"], []),
 })
 # 여러 줄을 더해야 하는 계정(재무상태표): 이름 규칙으로 찾는다
 SUM = {
@@ -66,14 +72,20 @@ SUM = {
     "acc_cash": re.compile(r"^(현금및현금성자산|단기금융상품)$"),
     "acc_lease_face": re.compile(r"리스부채"),
 }
+# 1년 내 만기 차입금(v4.2 A7) = 차입금 줄 중 이름이 '단기'·'유동'으로 시작하는 줄(리스부채 제외 — 분모도 리스 제외 차입금·사채)
+SUM["acc_debt_cur"] = re.compile(r"^(단기|유동)")
+# 단기금융자산(v4.2 A5 순차입금 B): 회사마다 '단기금융상품' 또는 '단기금융자산'으로 적음
+SUM["acc_stfin"] = re.compile(r"^(단기금융상품|단기금융자산|단기투자자산|단기예금)$")
+SUM_REQUIRE = {"acc_debt_cur": re.compile(r"(차입금|차입부채|사채|유동성장기부채)")}   # 이 정규식에도 맞아야 셈
+SUM_EXCLUDE_KEY = {"acc_debt_cur": re.compile(r"리스")}
 SUM_EXCLUDE = re.compile(r"(사채할인|상환할증|전환권조정|대여금|이자|미지급|충당)")
 ALL_KEYS = list(MAP) + list(SUM)
-ABS_KEYS = {"acc_capex_ppe", "acc_capex_int", "acc_int_paid", "acc_int_paid_fin", "acc_dep", "acc_amort", "acc_rou_dep",
+ABS_KEYS = {"acc_hybrid_paid", "acc_hybrid_dist", "acc_capex_ppe", "acc_capex_int", "acc_int_paid", "acc_int_paid_fin", "acc_dep", "acc_amort", "acc_rou_dep",
             "acc_da_total"}   # 회사마다 부호 표기가 달라 절댓값 사용
-CF_KEYS = {"acc_ocf", "acc_capex_ppe", "acc_capex_int", "acc_int_paid", "acc_int_paid_fin", "acc_cfi", "acc_cff", "acc_fx",
+CF_KEYS = {"acc_hybrid_paid", "acc_hybrid_dist", "acc_ocf", "acc_capex_ppe", "acc_capex_int", "acc_int_paid", "acc_int_paid_fin", "acc_cfi", "acc_cff", "acc_fx",
            "acc_dep", "acc_amort", "acc_rou_dep", "acc_da_total"}
 FLOW = {"acc_revenue", "acc_op", "acc_ni", "acc_ni_owner", "acc_ni_nci", "acc_eps_basic", "acc_pretax", "acc_tax"} | CF_KEYS
-PARSER_VERSION = 8   # 계정을 늘리면 올린다(5: 지배·비지배 순이익 귀속 줄, 6: 차입부채 줄, 7: 중단영업으로 나눠 실은 귀속 줄, 8: 귀속 줄 허용 오차 — 2026-11-29) → 저장해 둔 원본 응답을 네트워크 없이 다시 해석
+PARSER_VERSION = 9   # 9: 신종자본증권·1년 내 만기 차입금·단기금융자산(2026-12-07 v4.2) / 계정을 늘리면 올린다(5: 지배·비지배 순이익 귀속 줄, 6: 차입부채 줄, 7: 중단영업으로 나눠 실은 귀속 줄, 8: 귀속 줄 허용 오차 — 2026-11-29) → 저장해 둔 원본 응답을 네트워크 없이 다시 해석
 
 
 def _num(s):
@@ -184,7 +196,29 @@ def _attrib_candidates_all(lst, key, col):
     return out
 
 
+HYBRID_DIST_NM = re.compile(r"^(신종자본증권|영구채|자본증권)(의)?(이익)?(배당|분배금|이자|이익분배|상환이자)")
+
+
+def _hybrid_dist(lst, col):
+    """자본변동표의 신종자본증권 이익분배금(결의액). 자본 구성요소별 줄이 여러 개라 '지배기업 소유주 지분 합계' 줄 → '연결재무제표 합계' 줄
+    → 구성요소 표시가 없는 줄 순서로 하나만 고름(이익잉여금 칸 줄과 합계 줄을 더하면 두 번 셈). 못 고르면 None"""
+    rows = [it for it in lst if it.get("sj_div") == "SCE" and (_norm_id(it.get("account_id")) == "dart_InterestExpenseForHybridBond"
+            or HYBRID_DIST_NM.match(re.sub(r"\s", "", it.get("account_nm", ""))))]
+    if not rows:
+        return None
+    det = lambda it: re.sub(r"\s", "", it.get("account_detail") or "-")
+    for ok in (lambda d: d.endswith("지배기업의소유주에게귀속되는지분[구성요소]") and d.count("|") == 1,
+               lambda d: d.startswith("연결재무제표[member]") or d == "자본[구성요소]",
+               lambda d: d in ("-", "")):
+        vs = [_num(it.get(col)) for it in rows if ok(det(it)) and _num(it.get(col)) is not None]
+        if vs:
+            return vs[0]
+    return None
+
+
 def _find(lst, key, col):
+    if key == "acc_hybrid_dist":
+        return _hybrid_dist(lst, col)
     if key in ATTRIB:
         return _find_attrib(lst, key, col)
     sjs, ids, names = MAP[key]
@@ -209,7 +243,8 @@ def _sum(lst, key, col):
         if it.get("sj_div") != "BS":
             continue
         nm = re.sub(r"\s", "", it.get("account_nm", ""))
-        if rx.search(nm) and not SUM_EXCLUDE.search(nm):
+        if rx.search(nm) and not SUM_EXCLUDE.search(nm) and (key not in SUM_REQUIRE or SUM_REQUIRE[key].search(nm)) \
+                and not (key in SUM_EXCLUDE_KEY and SUM_EXCLUDE_KEY[key].search(nm)):
             v = _num(it.get(col))
             if v is not None:
                 tot += v; hit = True

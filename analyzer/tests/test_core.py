@@ -1042,6 +1042,122 @@ class T(unittest.TestCase):
         self.assertIn("-478억", t); self.assertIn("**143억**", t); self.assertIn("ROA(당기순이익 기준)", t)
         conn.close()
 
+    def test_v42_parse_hybrid_and_debt_lines(self):
+        """v4.2: 신종자본증권 잔액·이익분배금(자본변동표는 구성요소 줄 중 지배 합계 줄 하나만)·1년 내 만기·단기금융자산"""
+        def row(sj, aid, nm, cur, prev, det="-"):
+            return {"rcept_no": "20260331001900", "reprt_code": "11011", "bsns_year": "2025", "sj_div": sj, "account_id": aid,
+                    "account_nm": nm, "account_detail": det, "thstrm_amount": str(cur), "frmtrm_amount": str(prev), "bfefrmtrm_amount": ""}
+        own = "자본 [구성요소]|지배기업의 소유주에게 귀속되는 지분 [구성요소]"
+        lst = [row("BS", "ifrs-full_Assets", "자산총계", 100, 90),
+               row("BS", "ifrs-full_CashAndCashEquivalents", "현금및현금성자산", 2638, 2524),
+               row("BS", "ifrs-full_CurrentFinancialAssets", "단기금융자산", 1096, 686),
+               row("BS", "ifrs-full_CurrentBorrowingsAndCurrentPortionOfNoncurrentBorrowings", "단기차입금및사채", 15027, 15728),
+               row("BS", "ifrs-full_LongtermBorrowings", "장기차입금및사채", 10602, 8946),
+               row("BS", "-", "유동리스부채", 30, 20), row("BS", "-", "비유동리스부채", 70, 60),
+               row("BS", "dart_HybridBonds", "신종자본증권", 4471, 4471),
+               row("CF", "dart_InterestPaidToHybridBond", "신종자본증권이익분배금", 320, 194),
+               row("SCE", "dart_InterestExpenseForHybridBond", "신종자본증권이익분배금", 313, 192, "연결재무제표 [member]"),
+               row("SCE", "dart_InterestExpenseForHybridBond", "신종자본증권이익분배금", 0, 0, own + "|자본금"),
+               row("SCE", "dart_InterestExpenseForHybridBond", "신종자본증권이익분배금", 313, 192, own + "|연결이익잉여금"),
+               row("SCE", "dart_InterestExpenseForHybridBond", "신종자본증권이익분배금", 313, 192, own)]
+        vals = {(y, k): v for (y, per, k, v, col) in dart.parse_statement({"list": lst})["values"]}
+        self.assertEqual(vals[(2025, "acc_hybrid")], 4471); self.assertEqual(vals[(2025, "acc_hybrid_dist")], 313)
+        self.assertEqual(vals[(2024, "acc_hybrid_dist")], 192); self.assertEqual(vals[(2025, "acc_hybrid_paid")], 320)
+        self.assertEqual(vals[(2025, "acc_debt_cur")], 15027)          # 유동리스부채는 빼고
+        self.assertEqual(vals[(2025, "acc_debt")], 15027 + 10602 + 100)
+        self.assertEqual(vals[(2025, "acc_stfin")], 1096); self.assertEqual(vals[(2025, "acc_cash")], 2638)   # 기존 현금 규칙은 그대로
+
+    def test_v42_shares_mcap_eps_check(self):
+        """v4.2 A1·A2: 지금 시가총액은 분기말 발행 보통주 × 종가 · 신종자본증권 배당을 빼면 EPS 경고 없음, 못 빼면 원인 후보와 함께 경고"""
+        import shutil
+        from analyzer import pipeline, validate
+        tmp = tempfile.mkdtemp()
+        for hyb in (True, False):
+            path = os.path.join(tmp, f"k{hyb}.db"); shutil.copy(os.path.join(config.DATA_DIR, "analyzer.db"), path)
+            conn, code = _make_fakekolon(path, hybrid=hyb)
+            P = config.periods(2026)
+            pipeline.compute(conn, code, P); validate.run(conn, code, P)
+            mc = db.current_fact(conn, code, 2026, "market_cap", "ASOF")
+            self.assertAlmostEqual(mc["value"], 35200 * 29_946_032 / 1e8, delta=0.5)     # 10,541억(합병 신주 포함)
+            self.assertIn("2026 Q3말", mc["status_note"]); self.assertNotIn("주의", mc["status_note"])
+            w = [r["message"] for r in conn.execute("SELECT message FROM validation WHERE stock_code=? AND check_no=2 AND level='WARN' AND fiscal_year=2025", (code,))]
+            if hyb:
+                self.assertEqual(w, [])
+            else:
+                self.assertTrue(w and "원인 후보" in w[0] and "잔액 4,472억이 있는데 이익분배금을 못 읽음" in w[0] and "우선주 2,767,860주" in w[0], w)
+            seg = [r["message"] for r in conn.execute("SELECT message FROM validation WHERE stock_code=? AND check_no=14", (code,))]
+            self.assertTrue(any("'필름/전자재료' 12.0% → 0.0%" in m and "재분류 가능성" in m for m in seg), seg)
+            self.assertTrue(any("'화학' 30.0% → 42.0%" in m for m in seg), seg)
+            conn.close()
+
+    def test_v42_factsheet_numbers(self):
+        """v4.2 A5·A7·A10·최근 12개월: 명세 기대값(코오롱인더)과 같은 숫자"""
+        import shutil
+        from analyzer import pipeline, factsheet as fs
+        tmp = tempfile.mkdtemp(); path = os.path.join(tmp, "k.db"); shutil.copy(os.path.join(config.DATA_DIR, "analyzer.db"), path)
+        conn, code = _make_fakekolon(path)
+        P = config.periods(2026); pipeline.compute(conn, code, P)
+        c = fs.Ctx(conn, code, P)
+        nd = fs.net_debt(c)
+        self.assertAlmostEqual(nd["A"], 23148, delta=0.5); self.assertAlmostEqual(nd["B"], 22477, delta=0.5)
+        m = fs.maturity(c)
+        self.assertAlmostEqual(m["share"] * 100, 76.5, delta=0.05); self.assertAlmostEqual(m["prev"][3] * 100, 58.6, delta=0.05)
+        t = fs.ttm(c)
+        self.assertAlmostEqual(t["op"], 2120, delta=0.5); self.assertAlmostEqual(t["int"], 1069, delta=0.5)
+        s, h = fs.shares(c), fs.hybrid(c)
+        self.assertEqual(s["float_all"], 29_946_032 + 2_767_860 - 3_775); self.assertAlmostEqual(h["annual"], 313.5, delta=0.01)
+        self.assertIn("2025년 자본변동표", h["annual_src"])
+        cr = fs.criteria(c, s, h, t)
+        self.assertIn("4분기 영업이익: 631억(= 2026E 컨센서스 2,600 − 3분기 누적 1,969)", cr["lines"][0]); self.assertIn("[수동 입력]억", cr["lines"][0])
+        self.assertIn("19,411 ÷ (2,216 + 671 + ", cr["lines"][1])
+        f26 = cr["fair"][0]
+        self.assertAlmostEqual(f26["adj"], (900 - 313.5) * 1e8 / s["float_all"] * 10 * f26["f"], delta=1)
+        self.assertAlmostEqual(f26["old"], 3.0 * 99000 / 10 * f26["f"], delta=1)
+        # 수동 입력표가 다 차 있으면 그 값(잔액 × 표면금리)을 씀
+        db.hybrid_save(conn, code, {"issue_date": "2023-06-01", "balance_eok": "2,000", "coupon_pct": "7.603%", "rcept_no": "20230601000123"})
+        db.hybrid_save(conn, code, {"issue_date": "2024-03-01", "balance_eok": "2500", "coupon_pct": "6.457"})
+        h2 = fs.hybrid(fs.Ctx(conn, code, P))
+        self.assertAlmostEqual(h2["annual"], 2000 * 0.07603 + 2500 * 0.06457, delta=0.01); self.assertIn("수동 입력표", h2["annual_src"])
+        with self.assertRaises(ValueError):
+            db.hybrid_save(conn, code, {"issue_date": "2024/03/01", "balance_eok": "1"})
+        with self.assertRaises(ValueError):
+            db.hybrid_save(conn, code, {"balance_eok": "1", "rcept_no": "123"})
+        rid = db.hybrid_list(conn, code)[1]["id"]
+        self.assertEqual(db.hybrid_delete(conn, code, rid), 1); self.assertEqual(len(db.hybrid_list(conn, code)), 1)
+        conn.close()
+
+    def test_v42_prompt_parts_and_v41_kept(self):
+        """v4.2: 역할 3개·대조·후속(템플릿 문구 그대로, 앱이 채운 숫자) · v4.1은 기존 그대로 · DB는 읽기만"""
+        import shutil
+        from analyzer import pipeline, research
+        tmp = tempfile.mkdtemp(); path = os.path.join(tmp, "k.db"); shutil.copy(os.path.join(config.DATA_DIR, "analyzer.db"), path)
+        conn, code = _make_fakekolon(path)
+        P = config.periods(2026); pipeline.compute(conn, code, P)
+        n0 = conn.execute("SELECT COUNT(*) FROM facts").fetchone()[0]
+        r = research.build_v42(conn, code, P, "P", "이유 한 줄", __import__("datetime").date(2026, 12, 7))
+        self.assertEqual([p["key"] for p in r["parts"]], ["num", "biz", "mkt", "cmp", "fol"])
+        for p, tag, role in zip(r["parts"][:3], ("숫자검증", "사업산업", "시장일정"), ("숫자 검증", "사업·산업", "시장·일정")):
+            t = p["text"]
+            self.assertIn(f"요청 번호: P-{code}-2026-12-07-{tag} · 조사양식 v4.2", t)
+            self.assertIn(f"───── 역할 모듈: {role} ─────", t)
+            self.assertIn("- 주가: 2026-12-07 종가 35,200원", t)
+            self.assertIn("- 주식 수: 보통주 29,946,032주 · 우선주 2,767,860주 · 자사주 3,775(보통 3,775 · 우선 0)주 (2026 Q3말(2026-09-30) · DART 주식의 총수 현황)", t)
+            self.assertIn("- 순차입금: A(현금성자산 차감) 23,148억 / B(단기금융자산까지 차감) 22,477억", t)
+            self.assertIn("- 신종자본증권: 잔액 4,472억 · 연 배당 313.5(2025년 자본변동표 실제 이익분배금(DART))억", t)
+            self.assertIn("## 판정 기준 (앱 제공 · 바꾸지 말 것)", t); self.assertIn("- 후속 프롬프트는 쓰지 말 것(대조 단계에서 만든다).", t)
+            self.assertIn("## 자료 1. 앱이 이미 아는 사실", t); self.assertIn("## 자료 2. 이 회사가 뽑힌 이유", t); self.assertIn("이유 한 줄", t)
+            self.assertIn("재분류 가능성 — 원문 확인 필요", t); self.assertIn("1년 내 만기 비중 = 유동 차입금·사채 19,411 ÷ 차입금·사채(리스 제외) 25,364 = **76.5%**", t)
+            self.assertNotIn("## 10. 이어서 조사할 질문", t)
+        self.assertIn("(공시 업종코드 ", r["parts"][1]["text"])
+        cmp_t = r["parts"][3]["text"]
+        self.assertIn(f"# 조사 결과 대조 — 가상인더({code}) · 기준일 2026-12-07", cmp_t); self.assertIn("[답변 3]", cmp_t)
+        self.assertIn("4분기 영업이익: 631억", cmp_t); self.assertIn("───── 후속 템플릿 시작 ─────", cmp_t)
+        self.assertIn(f"요청 번호: P-{code}-2026-12-07-[차수]", r["parts"][4]["text"])
+        old = research.build(conn, code, P, "P", "이유 한 줄")
+        self.assertIn("## 10. 이어서 조사할 질문", old); self.assertNotIn("기준 자료", old); self.assertNotIn("조사양식 v4.2", old)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM facts").fetchone()[0], n0)
+        conn.close()
+
     def test_hidden_debt_small_identified(self):
         """2026-11-28(예스티): 본문 차입금이 0이거나 이자에 비해 너무 작으면 '미식별' — 작은 값으로 계산하지 않음"""
         from analyzer import standards
@@ -2261,6 +2377,54 @@ def _make_fake077(path):
                                           (2026, "op_income", "2026-08-28", 329, "억원"), (2026, "op_income", "2026-11-20", 339, "억원")])
     db.put_fact(conn, code, 2026, "acc_revenue", 993 * E, period="Q3", unit="원", basis="CFS", source="DART", source_ref="Q3")
     db.put_fact(conn, code, 2026, "acc_op", 196 * E, period="Q3", unit="원", basis="CFS", source="DART", source_ref="Q3")
+    conn.commit()
+    return conn, code
+
+
+def _make_fakekolon(path, hybrid=True):
+    """v4.2(2026-12-07) 시험용 가상 회사 — 코오롱인더 명세의 기대값을 그대로 넣음(억원)"""
+    from analyzer import pipeline
+    conn = db.connect(path)
+    code = "T20110"
+    db.ensure_company(conn, code, "가상인더")
+    db.set_induty(conn, code, "201")
+    E = 1e8
+    put = lambda y, k, v, per="FY", ref=None: db.put_fact(conn, code, y, k, v, period=per, unit="원", basis="CFS", source="DART",
+                                                          source_ref=ref or f"R{y}{per}")
+    for y, d in {2024: dict(rev=52000, op=1500, nio=986.1, hy=192.4, debt=24674, cur=15728, cash=2524, st=686, ip=900),
+                 2025: dict(rev=50000, op=1089, nio=382.9, hy=313.5, debt=25629, cur=15027, cash=2638, st=1096, ip=1050)}.items():
+        put(y, "acc_revenue", d["rev"] * E); put(y, "acc_op", d["op"] * E); put(y, "acc_ni", d["nio"] * E); put(y, "acc_ni_owner", d["nio"] * E)
+        sh = 27_515_906 + 2_767_860 - 3_775
+        put(y, "acc_eps_basic", round((d["nio"] - d["hy"]) * E / sh))
+        put(y, "acc_eq_owner", 30000 * E); put(y, "acc_eq", 31000 * E); put(y, "acc_liab", 40000 * E); put(y, "acc_assets", 71000 * E)
+        put(y, "acc_debt", d["debt"] * E); put(y, "acc_debt_cur", d["cur"] * E); put(y, "acc_cash_only", d["cash"] * E); put(y, "acc_cash", d["cash"] * E)
+        put(y, "acc_stfin", d["st"] * E); put(y, "acc_lease_face", 0); put(y, "acc_hybrid", 4471.6 * E)
+        if hybrid:
+            put(y, "acc_hybrid_dist", d["hy"] * E)
+        put(y, "acc_ocf", 3000 * E); put(y, "acc_capex_ppe", 2000 * E); put(y, "acc_int_paid", d["ip"] * E); put(y, "acc_dep", 2500 * E)
+        for k, v in (("shares_common", 27_515_906), ("shares_pref", 2_767_860), ("treasury_common", 3_775), ("treasury_pref", 0)):
+            db.put_fact(conn, code, y, k, v, unit="주", basis="-", source="DART", source_ref=f"S{y}")
+        db.put_fact(conn, code, y, "price_close", 40000, unit="원", basis="-", source="Kiwoom", source_ref="adj")
+        db.put_fact(conn, code, y, "price_close_raw", 40000, unit="원", basis="-", source="Kiwoom", source_ref="raw")
+    # 2025 3분기 누적(전년 같은 기간) · 2026 3분기 누적·3분기말
+    for k, v in (("acc_op", 938), ("acc_int_paid", 780), ("acc_ocf", 2000), ("acc_capex_ppe", 1500), ("acc_revenue", 37000), ("acc_dep", 1800)):
+        put(2025, k, v * E, "Q3", "Q3-2026")
+    for k, v in (("acc_op", 1969), ("acc_int_paid", 799), ("acc_ocf", 2500), ("acc_capex_ppe", 1400), ("acc_revenue", 38000), ("acc_dep", 1900),
+                 ("acc_debt", 25364), ("acc_debt_cur", 19411), ("acc_cash_only", 2216), ("acc_cash", 2216), ("acc_stfin", 671), ("acc_lease_face", 0),
+                 ("acc_hybrid", 4471.6), ("acc_eq_owner", 30500), ("acc_eq", 31500), ("acc_liab", 41000)):
+        put(2026, k, v * E, "Q3", "Q3-2026")
+    for k, v in (("shares_common", 29_946_032), ("shares_pref", 2_767_860), ("treasury_common", 3_775), ("treasury_pref", 0)):
+        db.put_fact(conn, code, 2026, k, v, period="Q3", unit="주", basis="-", source="DART", source_ref="SQ3", as_of="2026-09-30")
+    db.put_fact(conn, code, 2026, "price_close", 35200, period="ASOF", unit="원", basis="-", source="Kiwoom", source_ref="now", as_of="2026-12-07")
+    pipeline.ensure_capital(conn)
+    conn.execute("INSERT INTO capital_events VALUES (?,?,?,?,?,?,?)", (code, "2026-04-01", "합병", "보통주", 2_430_126, "M1", db.now()))
+    for ty, m, v in [(2026, "op_income", 2600), (2026, "net_income", 900), (2026, "eps", 1950), (2026, "roe", 3.0), (2026, "bps", 99000),
+                     (2027, "op_income", 3200), (2027, "net_income", 1400), (2027, "eps", 3600), (2027, "roe", 4.5), (2027, "bps", 101000)]:
+        db.add_consensus(conn, code, ty, m, v, "WiseReport", "2026-11-20", unit="억원" if m in ("op_income", "net_income") else "원", n_estimates=8)
+    db.add_segments(conn, code, "2026-03", [("필름/전자재료", 12.0, None, "%", None), ("화학", 30.0, None, "%", None), ("산업자재", 58.0, None, "%", None)],
+                    kind="mix", source="WiseReport")
+    db.add_segments(conn, code, "2026-09", [("필름/전자재료", 0.0, None, "%", None), ("화학", 42.0, None, "%", None), ("산업자재", 58.0, None, "%", None)],
+                    kind="mix", source="WiseReport")
     conn.commit()
     return conn, code
 

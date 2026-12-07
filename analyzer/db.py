@@ -85,6 +85,12 @@ CREATE TABLE IF NOT EXISTS validation (
   stock_code TEXT, run_at TEXT, check_no INTEGER, check_name TEXT,
   fiscal_year INTEGER, metric TEXT, level TEXT, message TEXT
 );
+CREATE TABLE IF NOT EXISTS hybrid_manual (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  stock_code TEXT NOT NULL, issue_date TEXT, balance_eok REAL, coupon_pct REAL,
+  stepup_date TEXT, call_date TEXT, rcept_no TEXT, memo TEXT, updated_at TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_hybrid_code ON hybrid_manual(stock_code);
 """
 
 
@@ -447,3 +453,63 @@ def fetched_recently(conn, source, key, ttl_days, ok_only=False):
         return False
     t = dt.datetime.fromisoformat(r["fetched_at"])
     return (dt.datetime.now() - t).days < ttl_days
+
+
+# ---- 신종자본증권 수동 입력표(2026-12-07 v4.2, 사용자 결정: 표면금리 등은 추정하지 않고 사람이 공시를 보고 적음) ----
+HYBRID_FIELDS = ("issue_date", "balance_eok", "coupon_pct", "stepup_date", "call_date", "rcept_no", "memo")
+
+
+def hybrid_list(conn, code):
+    return [dict(r) for r in conn.execute("SELECT * FROM hybrid_manual WHERE stock_code=? ORDER BY issue_date, id", (code,))]
+
+
+def _hy_clean(row):
+    def num(v, lo, hi, nm):
+        if v in (None, ""):
+            return None
+        try:
+            x = float(str(v).replace(",", "").replace("%", ""))
+        except ValueError:
+            raise ValueError(f"{nm}은(는) 숫자로 적어 주세요: {v}")
+        if not lo <= x <= hi:
+            raise ValueError(f"{nm} {x:g}은(는) {lo:g}~{hi:g} 사이여야 합니다")
+        return x
+
+    def day(v, nm):
+        v = str(v or "").strip()
+        if not v:
+            return None
+        try:
+            return dt.date.fromisoformat(v).isoformat()
+        except ValueError:
+            raise ValueError(f"{nm}은(는) YYYY-MM-DD로 적어 주세요: {v}")
+    rc = re.sub(r"\D", "", str(row.get("rcept_no") or ""))
+    if rc and len(rc) != 14:
+        raise ValueError(f"접수번호는 숫자 14자리입니다: {row.get('rcept_no')}")
+    return {"issue_date": day(row.get("issue_date"), "발행일"), "balance_eok": num(row.get("balance_eok"), 0, 1e7, "잔액(억원)"),
+            "coupon_pct": num(row.get("coupon_pct"), 0, 30, "표면금리(%)"), "stepup_date": day(row.get("stepup_date"), "스텝업 시점"),
+            "call_date": day(row.get("call_date"), "콜 날짜"), "rcept_no": rc or None, "memo": str(row.get("memo") or "").strip()[:200] or None}
+
+
+def hybrid_save(conn, code, row, row_id=None):
+    """한 건 저장(row_id가 있으면 고침). 반환: id"""
+    x = _hy_clean(row)
+    if x["balance_eok"] is None:
+        raise ValueError("잔액(억원)은 꼭 적어 주세요")
+    if row_id:
+        n = conn.execute(f"UPDATE hybrid_manual SET {', '.join(k + '=?' for k in HYBRID_FIELDS)}, updated_at=? WHERE id=? AND stock_code=?",
+                         [x[k] for k in HYBRID_FIELDS] + [now(), int(row_id), code]).rowcount
+        if not n:
+            raise ValueError("고칠 줄을 찾지 못함")
+        conn.commit()
+        return int(row_id)
+    cur = conn.execute(f"INSERT INTO hybrid_manual (stock_code, {', '.join(HYBRID_FIELDS)}, updated_at) VALUES (?{',?' * len(HYBRID_FIELDS)},?)",
+                       [code] + [x[k] for k in HYBRID_FIELDS] + [now()])
+    conn.commit()
+    return cur.lastrowid
+
+
+def hybrid_delete(conn, code, row_id):
+    n = conn.execute("DELETE FROM hybrid_manual WHERE id=? AND stock_code=?", (int(row_id), code)).rowcount
+    conn.commit()
+    return n

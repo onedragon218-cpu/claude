@@ -152,16 +152,17 @@ def _period_end(y, period):
     return {"FY": f"{y}-12-31", "H1": f"{y}-06-30", "Q1": f"{y}-03-31", "Q3": f"{y}-09-30"}.get(period)
 
 
-def ingest_shares(conn, code, year, parsed, stats=None):
+def ingest_shares(conn, code, year, parsed, stats=None, period="FY"):
+    """period='FY'면 연말, 'Q1'·'H1'·'Q3'면 그해 분기말 주식 수(2026-12-07 v4.2 A1: 지금 시가총액은 가장 최근 분기말 주식 수로 — 합병·증자 반영)"""
     ref = parsed.get("rcept_no")
     for k, metric in (("common", "shares_common"), ("pref", "shares_pref"),
                       ("treasury_common", "treasury_common"), ("treasury_pref", "treasury_pref")):
         if k in parsed:
-            r = db.put_fact(conn, code, year, metric, parsed[k], unit="주", basis="-", source="DART", source_ref=ref,
-                            source_url=f"https://dart.fss.or.kr/dsaf001/main.do?rcpNo={ref}", as_of=f"{year}-12-31",
-                            status_note="DART 주식의 총수 현황")
+            r = db.put_fact(conn, code, year, metric, parsed[k], period=period, unit="주", basis="-", source="DART", source_ref=ref,
+                            source_url=f"https://dart.fss.or.kr/dsaf001/main.do?rcpNo={ref}", as_of=_period_end(year, period),
+                            status_note="DART 주식의 총수 현황" + ("" if period == "FY" else f"({period}말)"))
             if r == "same":
-                cur = db.current_fact(conn, code, year, metric)
+                cur = db.current_fact(conn, code, year, metric, period)
                 if cur is not None and cur["status"] == "STALE":
                     db.set_status(conn, cur["id"], "UNVERIFIED", "재수집 결과 기존 값과 같음")
             if stats:
@@ -276,6 +277,10 @@ def plan(conn, code, P):
         "SELECT DISTINCT period FROM facts WHERE stock_code=? AND fiscal_year=? AND period IN ('Q1','H1','Q3') "
         "AND is_current=1", (code, cur))]
     need["interim"] = "Q3" not in have_interim
+    have_sh = [r["period"] for r in conn.execute(
+        "SELECT DISTINCT period FROM facts WHERE stock_code=? AND fiscal_year=? AND metric='shares_common' AND period IN ('Q1','H1','Q3') "
+        "AND is_current=1", (code, cur))]
+    need["interim_shares"] = "Q3" not in have_sh       # 올해 분기말 주식 수(지금 시가총액용, v4.2 A1)
     need["asof_price"] = not db.fetched_recently(conn, "price", f"{code}:asof", config.TTL_DAYS["price_asof"], ok_only=True) and \
         _asof_age(conn, code, cur) != 0
     need["consensus"] = not db.fetched_recently(conn, "consensus", code, config.TTL_DAYS["consensus"], ok_only=True) and \
@@ -381,6 +386,30 @@ def collect(conn, code, P, stats, offline=False, fresh=False):
             db.log_fetch(conn, "dart_shares", key, code, False, 0, str(e))
             stats.notes.append(f"{y} 주식 수 미확보: {e}")
             break
+
+    # 3-2) 올해 분기말 주식 수(최신 보고서부터, 2026-12-07 v4.2 A1) — 지금 시가총액이 지난 연말 주식 수에 머물면 합병·증자 뒤 틀림
+    if need.get("interim_shares") and has_key:
+        have_sh = {r["period"] for r in conn.execute("SELECT DISTINCT period FROM facts WHERE stock_code=? AND fiscal_year=? AND "
+                                                      "metric='shares_common' AND is_current=1", (code, P["current"]))}
+        for reprt in ("11014", "11012", "11013"):
+            per = dart.REPRT_PERIOD[reprt]
+            if per in have_sh:
+                break                       # 이미 있는 가장 최근 분기보다 옛 보고서는 받지 않음
+            key = f"{code}:{P['current']}:{reprt}"
+            if db.fetched_recently(conn, "dart_shares_q", key, config.TTL_DAYS["dart_report_missing"]):
+                continue
+            try:
+                stats.req("DART")
+                parsed = dart.parse_shares(dart.fetch_shares(_corp(), P["current"], reprt))
+                if parsed.get("common"):
+                    ingest_shares(conn, code, P["current"], parsed, stats, period=per)
+                db.log_fetch(conn, "dart_shares_q", key, code, bool(parsed.get("common")), len(parsed))
+                if parsed.get("common"):
+                    break
+            except dart.DartUnavailable as e:
+                db.log_fetch(conn, "dart_shares_q", key, code, False, 0, str(e))
+                stats.notes.append(f"{P['current']} 분기말 주식 수 미확보: {e}")
+                break
 
     # 4) 현재 연도 분기·반기 실적(최신 보고서부터)
     if need["interim"] and has_key:
@@ -905,6 +934,23 @@ def _st(fm, y, k):
     return None if r is None else r["status"]
 
 
+def current_shares(conn, code, P):
+    """지금 기준 주식 수(가장 최근 보고서의 주식의 총수 현황): 올해 3분기말 → 반기말 → 1분기말 → 가장 최근 연말.
+    반환: dict(common, pref, treasury_common, treasury_pref, period, year, label, ref=(year, 'shares_common', period), as_of, rcept_no)"""
+    cy = P["current"]
+    cands = [(cy, p) for p in ("Q3", "H1", "Q1")] + [(y, "FY") for y in sorted(P["past"], reverse=True)]
+    for y, per in cands:
+        r = db.current_fact(conn, code, y, "shares_common", per)
+        if r is None or not r["value"]:
+            continue
+        g = lambda k: (db.current_fact(conn, code, y, k, per) or {"value": None})["value"]
+        return {"common": r["value"], "pref": g("shares_pref"), "treasury_common": g("treasury_common"), "treasury_pref": g("treasury_pref"),
+                "period": per, "year": y, "as_of": r["as_of"], "rcept_no": r["source_ref"], "ref": (y, "shares_common", per),
+                "label": f"{y}년말" if per == "FY" else f"{y} {per}말({r['as_of']})"}
+    return {"common": None, "pref": None, "treasury_common": None, "treasury_pref": None, "period": None, "year": None,
+            "as_of": None, "rcept_no": None, "ref": None, "label": None}
+
+
 def shares_for_bps(fm, y):
     """BPS용 유통주식수 = (보통주+우선주) − 자기주식. 공식 주식 수가 없으면 None."""
     c = _v(fm, y, "shares_common")
@@ -1137,7 +1183,7 @@ def fetch_capital(conn, code, P, stats=None, corp=None):
 
 
 RECALC_KEY = "recalc"        # 새 계산 규칙을 설치한 뒤 회사마다 한 번(키 = 해석 규칙 버전 + 계산 판)
-RECALC_VER = 9               # 9: 원문 주석 표 감가상각(2026-12-06), 8: XBRL 읽기 오류·후보 이름 기록(2026-12-05-5), 7: 감가상각비 없는 해 XBRL 다시 해석(2026-12-05), 3: 고쳐 실은 숫자·10년 주가·수정 계수, 4: 한 해는 한 보고서·중단영업 귀속 줄, 5: 기준 보고서·허용 오차, 6: 지배 줄 포함 기준 보고서·계산값 비우기(2026-11-30)
+RECALC_VER = 10              # 10: 신종자본증권·1년 내 만기·단기금융자산 계정, 지금 시가총액·BPS는 분기말 주식 수(2026-12-07 v4.2), 9: 원문 주석 표 감가상각(2026-12-06), 8: XBRL 읽기 오류·후보 이름 기록(2026-12-05-5), 7: 감가상각비 없는 해 XBRL 다시 해석(2026-12-05), 3: 고쳐 실은 숫자·10년 주가·수정 계수, 4: 한 해는 한 보고서·중단영업 귀속 줄, 5: 기준 보고서·허용 오차, 6: 지배 줄 포함 기준 보고서·계산값 비우기(2026-11-30)
 
 
 def recalc_todo(conn):
@@ -1325,18 +1371,32 @@ def compute(conn, code, P, stats=None):
             [(cy, "acc_liab", per), (cy, "acc_eq", per)], period=per, data_type="PARTIAL", extra_note=f"{per}말")
         last = max([y for y in P["past"] if shares_for_bps(fm, y)] or [None], key=lambda v: v or 0)
         sh = shares_for_bps(fm, last) if last else None
+        sref, slab = (last or cy - 1, "shares_common" if sh else "shares_derived", "FY"), f"{last}년말 주식 수"
+        q = current_shares(conn, code, P)          # 올해 분기말 주식 수가 있으면 그것(v4.2 A1: 주식 수 한 표로 통일)
+        if q["period"] in ("Q1", "H1", "Q3") and q["common"]:
+            sh = q["common"] + (q["pref"] or 0) - (q["treasury_common"] or 0) - (q["treasury_pref"] or 0)
+            sref, slab = q["ref"], f"{q['label']} 유통주식 수(보통+우선−자사주)"
         if eqo is not None and (sh or med):
-            put(cy, "bps", eqo / (sh or med), [(cy, "acc_eq_owner", per), (last or cy - 1, "shares_common" if sh else "shares_derived", "FY")],
+            put(cy, "bps", eqo / (sh or med), [(cy, "acc_eq_owner", per), sref if sh else (cy - 1, "shares_derived", "FY")],
                 period=per, data_type="PARTIAL",
-                extra_note=f"{per}말 자본 / " + (f"{last}년말 주식 수" if sh else f"역산 주식수 중앙값(주의)"))
+                extra_note=f"{per}말 자본 / " + (slab if sh else f"역산 주식수 중앙값(주의)"))
     px = _vp(cy, "price_close", "ASOF")
     if px is not None:
-        last = max([y for y in P["past"] if _v(fm, y, "shares_common")] or [0])
-        c = _v(fm, last, "shares_common") if last else None
-        put(cy, "market_cap", px * (c or med) / 1e8 if (c or med) else None,
-            [(cy, "price_close", "ASOF"), (last or cy - 1, "shares_common" if c else "shares_derived", "FY")],
-            period="ASOF", data_type="PARTIAL",
-            extra_note=f"기준일 {interim[(cy, 'price_close', 'ASOF')]['as_of']} 주가" + ("" if c else " × 역산 주식수(주의)"))
+        # 지금 시가총액 = 기준일 보통주 종가 × 가장 최근 보통주 **발행** 주식 수(자사주 포함, 우선주 제외 — 거래소 시가총액과 같은 기준).
+        # 2026-12-07 v4.2 A1: 예전엔 지난 연말 주식 수를 써서 그 뒤 합병·증자 신주가 빠졌음(코오롱인더 2026-04 ENP 합병 신주)
+        sh_now = current_shares(conn, code, P)
+        c, c_ref = sh_now["common"], sh_now["ref"]
+        asof = interim[(cy, 'price_close', 'ASOF')]['as_of']
+        if c:
+            note = f"기준일 {asof} 주가 × {sh_now['label']} 보통주 발행주식 {c:,.0f}주(자사주 포함·우선주 제외)"
+            if sh_now["period"] == "FY":
+                note += " — 올해 분기말 주식 수를 아직 못 받아 지난 연말 주식 수 사용: 그 뒤 합병·증자·소각이 있었으면 어긋남(주의)"
+            put(cy, "market_cap", px * c / 1e8, [(cy, "price_close", "ASOF"), c_ref], period="ASOF", data_type="PARTIAL", extra_note=note)
+        else:
+            put(cy, "market_cap", px * med / 1e8 if med else None, [(cy, "price_close", "ASOF"), (cy - 1, "shares_derived", "FY")],
+                period="ASOF", data_type="PARTIAL",
+                extra_note=f"기준일 {asof} 주가 × 역산 주식수 기간 중앙값(지배순이익 ÷ EPS — 공식 주식 수가 없어 대신 씀, 우선주 포함·연도 혼합이라 "
+                           "틀릴 수 있음: 주의)")
     conn.commit()
 
 

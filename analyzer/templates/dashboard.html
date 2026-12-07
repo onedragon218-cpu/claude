@@ -110,7 +110,14 @@ code{background:var(--surface-2);padding:1px 5px;border-radius:4px;font-size:12.
 #rp-modal{position:fixed;inset:0;background:rgba(0,0,0,.45);display:none;z-index:1000;align-items:center;justify-content:center;padding:16px}
 #rp-modal.on{display:flex}
 #rp-box{background:var(--surface-1);color:var(--text-primary);border:1px solid var(--border);border-radius:8px;width:min(920px,100%);max-height:92vh;display:flex;flex-direction:column;padding:14px;gap:8px}
-#rp-text{width:100%;flex:1;min-height:50vh;font-family:ui-monospace,Consolas,monospace;font-size:12px;background:var(--bg);color:var(--text-primary);border:1px solid var(--border);border-radius:6px;padding:8px;box-sizing:border-box}
+#rp-parts{display:flex;flex-wrap:wrap;gap:4px}
+#rp-parts button{font-size:12px;padding:2px 8px;border:1px solid var(--border);background:var(--surface-2);color:var(--text-secondary);border-radius:4px;cursor:pointer}
+#rp-parts button.on{border-color:var(--accent);color:var(--accent);font-weight:600}
+#rp-hy{font-size:12px;border:1px solid var(--border);border-radius:6px;padding:6px 8px}
+#rp-hy table{width:100%;border-collapse:collapse}
+#rp-hy td,#rp-hy th{padding:2px 3px;border-bottom:1px solid var(--border);text-align:left;white-space:nowrap}
+#rp-hy input{width:100%;min-width:70px;box-sizing:border-box;font-size:12px;padding:1px 3px;background:var(--bg);color:var(--text-primary);border:1px solid var(--border);border-radius:3px}
+#rp-text{width:100%;flex:1;min-height:42vh;font-family:ui-monospace,Consolas,monospace;font-size:12px;background:var(--bg);color:var(--text-primary);border:1px solid var(--border);border-radius:6px;padding:8px;box-sizing:border-box}
 </style>
 </head>
 <body>
@@ -734,8 +741,16 @@ code{background:var(--surface-2);padding:1px 5px;border-radius:4px;font-size:12.
 <div id="rp-modal"><div id="rp-box">
   <div style="display:flex;justify-content:space-between;align-items:center;gap:8px"><b id="rp-title">매수 판단 조사 프롬프트</b><span class="muted" id="rp-chars"></span></div>
   <div class="muted" style="font-size:12px">웹 검색이 되는 AI의 <b>새 대화</b>에 붙여 넣으세요. 한장조사(Claude 쪽) 프로젝트에는 붙여 넣지 마세요 — 그쪽 지침과 섞이지 않게. 앱은 이 글을 만들기만 하고 아무것도 바꾸지 않습니다.</div>
+  <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><label class="muted" style="font-size:12px">양식
+    <select id="rp-ver" title="v4.2: 역할 3개 조사 → 대조 → 후속(기본) · v4.1: 예전 한 장짜리 요청문"><option value="v4.2">v4.2 (기본)</option><option value="v4.1">v4.1</option></select></label>
+    <div id="rp-parts"></div></div>
+  <div class="muted" id="rp-hint" style="font-size:12px"></div>
   <textarea id="rp-text" readonly></textarea>
-  <div style="display:flex;gap:8px;align-items:center"><button id="rp-copy">복사</button><button id="rp-close">닫기</button><span class="muted" id="rp-msg"></span></div>
+  <div style="display:flex;gap:8px;align-items:center"><button id="rp-copy">이 부분 복사</button><button id="rp-close">닫기</button><span class="muted" id="rp-msg"></span></div>
+  <details id="rp-hy"><summary>신종자본증권 수동 입력표 <span class="muted" id="rp-hy-n"></span></summary>
+    <div class="muted" style="margin:4px 0">공시 '자본으로인정되는채무증권발행결정'을 보고 건별로 적으세요(추정하지 않음). 값이 있으면 EPS 점검과 조정 적정가에 쓰고, 없으면 자본변동표의 실제 이익분배금만 씁니다. 저장하면 요청문을 다시 만듭니다.</div>
+    <table id="rp-hy-t"></table>
+  </details>
 </div></div>
 <script>
 const D = /*__DATA__*/null;
@@ -1555,21 +1570,52 @@ if (SERVED) pollScan(false);
 const rpBtn = (tab, code, why) => `<button class="rp-btn" data-tab="${tab}" data-code="${esc(code)}" data-why="${esc(why)}" title="이 회사를 AI에게 조사시킬 글(매수 판단용)을 만들어 복사합니다">조사 프롬프트</button>`;
 const rpN = v => v==null ? '–' : Math.round(v).toLocaleString('ko-KR');
 const rpPct = v => v==null ? '' : `(현재가 대비 ${v>=0?'+':''}${(v*100).toFixed(0)}%)`;
-function rpOpen(title, text){ $('#rp-title').textContent = title; $('#rp-text').value = text; $('#rp-chars').textContent = text ? `${text.length.toLocaleString('ko-KR')}자` : ''; $('#rp-msg').textContent = ''; $('#rp-modal').classList.add('on'); }
+let RP = null;   // {tab, code, why, name, ver, parts, cur}
+function rpOpen(title, text){ $('#rp-title').textContent = title; RP = null; $('#rp-parts').innerHTML = ''; $('#rp-hint').textContent = ''; $('#rp-hy').style.display = 'none';
+  $('#rp-text').value = text; $('#rp-chars').textContent = text ? `${text.length.toLocaleString('ko-KR')}자` : ''; $('#rp-msg').textContent = ''; $('#rp-modal').classList.add('on'); }
+const RP_HINT = {num:'① 숫자 검증 · ② 사업·산업 · ③ 시장·일정 — 세 글을 각각 다른 AI(또는 새 대화)에 붙여 넣으세요.', biz:'① 숫자 검증 · ② 사업·산업 · ③ 시장·일정 — 세 글을 각각 다른 AI(또는 새 대화)에 붙여 넣으세요.', mkt:'① 숫자 검증 · ② 사업·산업 · ③ 시장·일정 — 세 글을 각각 다른 AI(또는 새 대화)에 붙여 넣으세요.',
+  cmp:'세 답을 받은 뒤: 이 글 끝의 [답변 1]~[답변 3] 아래에 답을 붙여 새 대화에 넣으세요.', fol:'대조 답이 만든 후속 질문의 형식입니다(빈칸은 대조 단계에서 채움).', all:'v4.1 한 장짜리 요청문입니다.'};
+function rpShow(i){ if (!RP) return; RP.cur = i; const p = RP.parts[i];
+  $('#rp-parts').querySelectorAll('button').forEach((b, j) => b.classList.toggle('on', j === i));
+  $('#rp-text').value = p.text; $('#rp-chars').textContent = `${p.text.length.toLocaleString('ko-KR')}자`; $('#rp-hint').textContent = RP_HINT[p.key] || ''; $('#rp-msg').textContent = ''; }
+function rpHyRender(rows){ if (!RP) return; const ok = RP.ver === 'v4.2'; $('#rp-hy').style.display = ok ? '' : 'none'; if (!ok) return;
+  rows = rows || []; $('#rp-hy-n').textContent = rows.length ? `(${rows.length}건)` : '(없음)';
+  const F = [['issue_date','발행일','2025-03-14'],['balance_eok','잔액(억원)','2000'],['coupon_pct','표면금리(%)','7.603'],['stepup_date','스텝업 시점','2030-03-14'],['call_date','콜 날짜','2028-03-14'],['rcept_no','출처 접수번호','14자리'],['memo','메모','']];
+  const inp = (r, f) => `<input data-f="${f[0]}" value="${esc(r && r[f[0]] != null ? String(r[f[0]]) : '')}" placeholder="${esc(f[2])}">`;
+  $('#rp-hy-t').innerHTML = '<tr>' + F.map(f=>`<th>${f[1]}</th>`).join('') + '<th></th></tr>' +
+    rows.map(r=>`<tr data-id="${r.id}">${F.map(f=>`<td>${inp(r, f)}</td>`).join('')}<td><button data-hy="save">고침</button> <button data-hy="del">삭제</button></td></tr>`).join('') +
+    `<tr data-id="">${F.map(f=>`<td>${inp(null, f)}</td>`).join('')}<td><button data-hy="save">추가</button></td></tr>`; }
+async function rpLoad(ver){ if (!RP) return; RP.ver = ver; $('#rp-ver').value = ver; $('#rp-text').value = ''; $('#rp-msg').textContent = '만드는 중…';
+  try { const r = await fetch(`/api/research/prompt?base_year=${BY}&ver=${encodeURIComponent(ver)}&tab=${RP.tab}&code=${encodeURIComponent(RP.code)}&why=${encodeURIComponent(RP.why)}`);
+    const j = await r.json().catch(()=>({error:'응답을 읽지 못함('+r.status+')'})); if (j.error) throw new Error(j.error);
+    RP.parts = j.parts; $('#rp-title').textContent = `매수 판단 조사 프롬프트 — ${RP.name} · ${j.version}`;
+    $('#rp-parts').innerHTML = j.parts.map((p, i) => `<button data-rp="${i}">${esc(p.title)}</button>`).join('');
+    rpShow(Math.min(RP.cur || 0, j.parts.length - 1)); rpHyRender(j.hybrid); }
+  catch(err){ $('#rp-msg').textContent = '만들지 못했습니다: ' + err.message; } }
+$('#rp-parts').addEventListener('click', e => { const b = e.target.closest('[data-rp]'); if (b) rpShow(+b.dataset.rp); });
+$('#rp-ver').onchange = () => { if (RP){ RP.cur = 0; rpLoad($('#rp-ver').value); } };
+$('#rp-hy-t').addEventListener('click', async e => { const b = e.target.closest('[data-hy]'); if (!b || !RP) return; const tr = b.closest('tr'); const id = tr.dataset.id || null;
+  let body;
+  if (b.dataset.hy === 'del'){ if (!confirm('이 신종자본증권 줄을 지울까요? 되돌릴 수 없습니다.')) return; body = {code: RP.code, action: 'delete', id}; }
+  else { const row = {}; tr.querySelectorAll('input').forEach(x => row[x.dataset.f] = x.value.trim()); body = {code: RP.code, id, row}; }
+  try { const r = await fetch('/api/hybrid', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)});
+    const j = await r.json().catch(()=>({error:'응답을 읽지 못함('+r.status+')'})); if (j.error) throw new Error(j.error);
+    await rpLoad(RP.ver); $('#rp-msg').textContent = '저장했습니다 — 요청문을 다시 만들었습니다.'; }
+  catch(err){ alert('저장하지 못했습니다: ' + err.message); } });
 $('#rp-close').onclick = () => $('#rp-modal').classList.remove('on');
 $('#rp-modal').addEventListener('click', e => { if (e.target.id === 'rp-modal') $('#rp-modal').classList.remove('on'); });
 $('#rp-copy').onclick = async () => { const t = $('#rp-text'); if (!t.value) return;
   t.focus(); t.select(); let ok = false;
   try { ok = document.execCommand('copy'); } catch(_) { ok = false; }
   if (!ok) { try { await Promise.race([navigator.clipboard.writeText(t.value), new Promise((_, no)=>setTimeout(()=>no(new Error('시간 초과')), 2000))]); ok = true; } catch(_) { ok = false; } }
-  $('#rp-msg').textContent = ok ? '복사했습니다 — AI 새 대화에 붙여 넣으세요.' : '자동 복사가 막혔습니다 — 글이 선택돼 있으니 Ctrl+C를 누르세요.'; };
+  const nm = RP && RP.parts ? `'${RP.parts[RP.cur].title}' ` : '';
+  $('#rp-msg').textContent = ok ? `${nm}복사했습니다 — AI 새 대화에 붙여 넣으세요.` : '자동 복사가 막혔습니다 — 글이 선택돼 있으니 Ctrl+C를 누르세요.'; };
 document.addEventListener('click', async e => { const b = e.target.closest('.rp-btn'); if (!b) return;
   if (!SERVED){ alert('「재무분석 열기」로 연 화면에서 쓰세요(앱 DB를 읽어 글을 만듭니다).'); return; }
   rpOpen('불러오는 중…', '');
-  try { const r = await fetch(`/api/research/prompt?base_year=${BY}&tab=${b.dataset.tab}&code=${encodeURIComponent(b.dataset.code)}&why=${encodeURIComponent(b.dataset.why)}`);
-    const j = await r.json().catch(()=>({error:'응답을 읽지 못함('+r.status+')'})); if (j.error) throw new Error(j.error);
-    rpOpen(`매수 판단 조사 프롬프트 — ${b.closest('tr').querySelector('a') ? b.closest('tr').querySelector('a').textContent : b.dataset.code}`, j.text); }
-  catch(err){ rpOpen('만들지 못했습니다: ' + err.message, ''); } });
+  const a = b.closest('tr') && b.closest('tr').querySelector('a');
+  RP = {tab: b.dataset.tab, code: b.dataset.code, why: b.dataset.why, name: a ? a.textContent : b.dataset.code, cur: 0, parts: []};
+  rpLoad($('#rp-ver').value || 'v4.2'); });
 
 // ---- B탭 전수 점검 (analyzer/audit.py, 2026-11-28) ----
 let AUD = null;
