@@ -1,7 +1,8 @@
 """조사 요청 v4.2 기준 자료(2026-12-07 사용자 승인 1단계) — 요청문의 '기준 고정'·'판정 기준'에 들어갈 숫자를 한곳에서 계산한다.
 
 - A1 주식 수 표: DART 주식의 총수 현황(가장 최근 분기말 → 연말). 지금 시가총액 = 보통주 종가 × 보통주 발행주식(자사주 포함, 우선주 제외)
-- A2 신종자본증권: 잔액(재무상태표)·이익분배금(자본변동표 결의액, 현금흐름표 지급액) + 사람이 적은 수동 입력표(db.hybrid_manual)
+- A2 신종자본증권: 잔액(재무상태표)·이익분배금(자본변동표 결의액, 현금흐름표 지급액) + 발행 공시 자동 읽기(collectors.dart_hybrid, 재무상태표 잔액과 대조)
+  + 자동 값이 틀릴 때만 쓰는 수동 입력표(db.hybrid_manual). 연 배당 우선순위: 수동 > 자동(대조 일치) > 자본변동표 실제
 - A5 순차입금 A/B/C: A = 차입금·사채(리스 제외) − 현금성자산 / B = A − 단기금융자산 / C = 앱 값(리스 포함, 화면 G·O와 같은 식)
 - A7 1년 내 만기 비중 = 유동 차입금·사채 ÷ 차입금·사채(리스 제외)
 - A9 사업부 비중 급변(0%가 되거나 10%p 넘게 바뀜) → '재분류 가능성 — 원문 확인 필요'
@@ -116,16 +117,28 @@ def hybrid(c):
     man_full = bool(man) and all(r["coupon_pct"] is not None and r["balance_eok"] is not None for r in man)
     man_annual = sum(r["balance_eok"] * r["coupon_pct"] / 100 for r in man if r["coupon_pct"] is not None and r["balance_eok"] is not None) if man else None
     last_act_y = max(act) if act else None
+    auto, auto_bad = None, []
+    try:
+        import datetime as _dt
+        from .collectors import dart_hybrid
+        from .pipeline import _period_end
+        iss, auto_bad = db.hyiss_latest(c.conn, c.code)
+        if iss:
+            auto = dart_hybrid.outstanding(iss, _e(bal), _period_end(y, per) if y else None, _dt.date.today().isoformat())
+    except Exception:      # noqa: BLE001 — 자동 자료가 없거나 깨져도 기존 값으로
+        auto = None
     if man_full:
-        annual, src = man_annual, "수동 입력표(잔액 × 표면금리 합)"
+        annual, src = man_annual, "수동 입력표(잔액 × 표면금리 합) — 사람이 고친 값이 자동 값보다 앞섬"
+    elif auto and auto["annual"] is not None:
+        annual, src = auto["annual"], "DART 발행 공시 자동 읽기(남은 회차 권면 × 표면이자율 합, 재무상태표 잔액과 대조 일치)"
     elif last_act_y is not None and act[last_act_y]:
         annual, src = act[last_act_y] / 1e8, f"{last_act_y}년 자본변동표 실제 이익분배금(DART)"
     else:
         annual, src = None, None
     return {"balance": _e(bal), "balance_when": c.pt_label(), "actual": {k: v / 1e8 for k, v in act.items()},
             "paid": {k: v / 1e8 for k, v in paid.items()}, "manual": man, "manual_full": man_full, "manual_annual": man_annual,
-            "annual": annual, "annual_src": src,
-            "has": bool((bal or 0) > 0 or any(act.values()) or man)}
+            "annual": annual, "annual_src": src, "auto": auto, "auto_bad": auto_bad,
+            "has": bool((bal or 0) > 0 or any(act.values()) or man or (auto and auto["face_sum"]))}
 
 
 def hybrid_lines(h, conn=None, code=None):
@@ -135,6 +148,27 @@ def hybrid_lines(h, conn=None, code=None):
          "- 연도별 이익분배금(자본변동표 결의액 → EPS 계산에서 빼는 금액 · 현금흐름표 지급액): "
          + (", ".join(f"{y} {_n(v, 1)}억" + (f"(지급 {_n(h['paid'].get(y), 1)}억)" if h['paid'].get(y) is not None else "")
                       for y, v in sorted(h["actual"].items())) or MISSING)]
+    a = h.get("auto")
+    if a and a["rows"]:
+        L += ["", "**발행 공시에서 자동으로 읽은 회차(DART 주요사항보고서 '자본으로인정되는채무증권발행결정')**", "",
+              "| 회차 | 납입일 | 권면(억) | 표면금리 | 연 배당(억) | 스텝업(이자율조정일1) | 콜 시점 | 만기 | 상태 | 접수번호 |",
+              "|---|---|---|---|---|---|---|---|---|---|"]
+        for r in a["rows"]:
+            st = r["status"] + (" · 스텝업 지남" if r.get("stepped") else "")
+            L.append(f"| 제{r['round']}회 | {r.get('pay_date') or MISSING} | {_n(r['face_won'] / 1e8)} | "
+                     f"{_n(r['coupon'], 3, '%') if r.get('coupon') is not None else MISSING} | {_n(r.get('annual_eok'), 1)} | "
+                     f"{r.get('stepup') or MISSING} | {r.get('call_date') or MISSING} | {r.get('maturity') or MISSING} | {st} | {r['rcept_no']} |")
+        for r in a["rows"]:
+            if r.get("why"):
+                L.append(f"  - 제{r['round']}회 {r['status']}: {r['why']}")
+        if a["note"]:
+            L.append(f"- 잔액 대조: {a['note']}")
+        L.append(f"- 자동 연 배당: {a['annual_note']}")
+        miss = [f"제{r['round']}회 {', '.join(r['missing'])}" for r in a["rows"] if r.get("missing")]
+        if miss:
+            L.append(f"- 원문에서 못 읽은 칸: {'; '.join(miss)} → {MISSING}(추정하지 않음)")
+    for r in h.get("auto_bad") or []:
+        L.append(f"- 읽지 못한 발행 공시: {str(r['rcept_dt'] or '')[:8]} {r['report_nm']} ({r['rcept_no']}) — {r['error'] or '회차를 못 읽음'}")
     if h["manual"]:
         L += ["", "| 발행일 | 잔액(억) | 표면금리 | 연 배당(억, 잔액×금리) | 스텝업 시점 | 콜 날짜 | 출처 접수번호 |", "|---|---|---|---|---|---|---|"]
         for r in h["manual"]:
@@ -145,9 +179,8 @@ def hybrid_lines(h, conn=None, code=None):
         if h["balance"] is not None and abs(sum(r['balance_eok'] or 0 for r in h['manual']) - h["balance"]) > max(1, 0.02 * h["balance"]):
             L.append(f"- 주의: 수동 입력 잔액 합 {_n(sum(r['balance_eok'] or 0 for r in h['manual']))}억 ≠ 재무상태표 {_n(h['balance'])}억"
                      "(발행비용 차감·상환·추가 발행 확인)")
-    else:
-        L.append(f"- 건별 발행일·표면금리·스텝업·콜 날짜: {MANUAL} (OpenDART에 구조화된 자료 없음 — "
-                 "'자본으로인정되는채무증권발행결정' 공시를 보고 앱의 [조사 프롬프트] 창 아래 수동 입력표에 적으면 반영)")
+    elif not (a and a["rows"]):
+        L.append(f"- 건별 발행일·표면금리·스텝업·콜 날짜: {MISSING} (발행 공시를 아직 못 받음 — [갱신]하면 DART에서 자동으로 읽음)")
     if conn is not None:
         import re
         rx = re.compile(r"자본으로인정되는채무증권|신종자본|영구채|조건부자본증권")
@@ -173,13 +206,14 @@ def net_debt(c, pt=None):
     notes = c.xn.get(y if per == "FY" else c.cy - 1)
     app = standards.net_debt(lambda yy, k, pp="FY": c.v(yy, k, pp), y, per, notes)
     lease = app["lease"] or 0
+    lease_found = app["lease"] is not None or bool(g("acc_lease_face"))
     dx = debt - lease_face
     A = dx - (cash_only or 0) if cash_only is not None else None
     B = A - stfin if A is not None and stfin is not None else None
     C = app["nd"]
     return {"when": c.pt_label((y, per)), "y": y, "per": per, "debt_ex_lease": _e(dx), "lease": _e(lease), "lease_face": _e(lease_face),
             "cash_only": _e(cash_only), "stfin": _e(stfin), "A": _e(A), "B": _e(B), "C": _e(C), "app_cash": _e(app["cash"]),
-            "app_debt": _e(app["debt"]), "debt_cur": _e(g("acc_debt_cur"))}
+            "app_debt": _e(app["debt"]), "debt_cur": _e(g("acc_debt_cur")), "lease_found": lease_found}
 
 
 def nd_lines(c):
@@ -187,7 +221,8 @@ def nd_lines(c):
     if nd is None:
         return [f"- 순차입금: {MISSING}(차입금 자료 없음)"]
     L = [f"- 기준 시점 {nd['when']} 연결 재무상태표 · 차입금·사채(리스 제외) {_n(nd['debt_ex_lease'])}억 · 현금성자산 {_n(nd['cash_only'])}억 · "
-         f"단기금융자산 {_n(nd['stfin']) if nd['stfin'] is not None else MISSING}억 · 리스부채 {_n(nd['lease'])}억",
+         f"단기금융자산 {_n(nd['stfin']) if nd['stfin'] is not None else MISSING}억 · 리스부채 "
+         + (f"{_n(nd['lease'])}억" if nd["lease_found"] else f"{MISSING}(재무상태표·주석에서 리스부채 줄을 못 찾음 — 0으로 계산)"),
          f"- **A**(차입금·사채 − 현금성자산) = {_n(nd['debt_ex_lease'])} − {_n(nd['cash_only'])} = **{_n(nd['A'])}억**",
          f"- **B**(A − 단기금융자산) = " + (f"{_n(nd['A'])} − {_n(nd['stfin'])} = **{_n(nd['B'])}억**" if nd["B"] is not None
                                           else f"{MISSING}(단기금융자산 줄을 못 읽음 — [갱신] 뒤 다시 확인)"),
@@ -195,7 +230,7 @@ def nd_lines(c):
     if nd["B"] is not None and nd["C"] is not None:
         gap = nd["C"] - nd["B"]
         cash_gap = (nd["cash_only"] or 0) + (nd["stfin"] or 0) - (nd["app_cash"] or 0)
-        L.append(f"  - C − B = {gap:+,.0f}억 = 리스부채 {_n(nd['lease'])}억 + 현금 차감 차이 {cash_gap:+,.0f}억"
+        L.append(f"  - C − B = {gap:+,.0f}억 = 리스부채 {_n(nd['lease']) if nd['lease_found'] else MISSING}억 + 현금 차감 차이 {cash_gap:+,.0f}억"
                  f"(B는 현금성+단기금융 {_n((nd['cash_only'] or 0) + (nd['stfin'] or 0))}억을 빼고, C는 {_n(nd['app_cash'])}억을 뺌)")
     return L
 
@@ -279,8 +314,11 @@ def segment_jumps(conn, code):
     from . import segments
     hist = segments.mix_history(conn, code)
     dates = sorted({h["as_of"] for h in hist})
-    if len(dates) < 2:
+    if not dates:
         return []
+    if len(dates) < 2:
+        return [f"'{h['name']}' 0.0%({dates[-1]}) — 재분류 가능성 — 원문 확인 필요(사업 정리로 단정하지 말 것)"
+                for h in hist if h["pct"] == 0]
     a = {h["name"]: h["pct"] for h in hist if h["as_of"] == dates[-2] and h["pct"] is not None}
     b = {h["name"]: h["pct"] for h in hist if h["as_of"] == dates[-1] and h["pct"] is not None}
     out = []
@@ -293,6 +331,12 @@ def segment_jumps(conn, code):
             out.append(f"'{nm}' {x:.1f}% → {y:.1f}%({y - x:+.1f}%p, {dates[-2]} → {dates[-1]}) — 재분류 가능성 — 원문 확인 필요")
         elif x is None and y is not None and y > SEG_JUMP and a:
             out.append(f"'{nm}' 새로 생김 {y:.1f}%({dates[-1]}) — 재분류 가능성 — 원문 확인 필요")
+    # 가장 최근 표에 0.0%로 남아 있는 줄: 직전 표에서도 0이었어도 경고(예전 표에서는 값이 있었을 수 있음, 2026-12-07)
+    for nm in sorted(b):
+        if b[nm] == 0 and not (a.get(nm) is not None and a[nm] > 0):
+            prev = [(d, h["pct"]) for d in dates[:-1] for h in hist if h["as_of"] == d and h["name"] == nm and (h["pct"] or 0) > 0]
+            out.append(f"'{nm}' 0.0%({dates[-1]})" + (f" — 예전 {prev[-1][0]} {prev[-1][1]:.1f}%" if prev else "")
+                       + " — 재분류 가능성 — 원문 확인 필요(사업 정리로 단정하지 말 것)")
     return out
 
 

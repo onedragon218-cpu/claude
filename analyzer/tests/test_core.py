@@ -1126,6 +1126,98 @@ class T(unittest.TestCase):
         self.assertEqual(db.hybrid_delete(conn, code, rid), 1); self.assertEqual(len(db.hybrid_list(conn, code)), 1)
         conn.close()
 
+    def test_hybrid_doc_parse(self):
+        """신종자본증권 발행 공시 원문(DART 표) → 회차·권면·금리·만기·스텝업·콜·납입일·상환 대상. 정정 공시는 본문(마지막 줄)을 씀"""
+        from analyzer.collectors import dart_hybrid as H
+        x = H.parse(_hy_doc("71", 200_000_000_000, "6.121", "2056년 09월 18일", "2029년 9월 18일", "2026년 09월 18일",
+                            "발행 금액은 당사가 발행한 제64회 사모 신종자본증권 2,000억원(금리 7.603%) 중도상환에 사용될 예정입니다."))
+        self.assertEqual((x["round"], x["face_won"], x["coupon"]), ("71", 200_000_000_000, 6.121))
+        self.assertEqual((x["maturity"], x["stepup"], x["pay_date"]), ("2056-09-18", "2029-09-18", "2026-09-18"))
+        self.assertEqual((x["call_years"], x["call_date"]), (3, "2029-09-18")); self.assertIn("납입일 + 3년", x["call_basis"])
+        self.assertEqual(x["redeems"], ["64"]); self.assertEqual(x["missing"], [])
+        c = H.parse(_hy_doc("66", 250_000_000_000, "6.457", "2054년 09월 06일", "2027년 9월 6일", "2024년 09월 06일",
+                            "발행금액 2,500억원은 채무상환자금으로 사용 예정입니다.", correction=True))
+        self.assertEqual((c["round"], c["coupon"], c["redeems"]), ("66", 6.457, []))
+        e = H.parse("<TABLE><TR><TD>1. 사채의 종류</TD><TD>회차</TD><TD>9</TD></TR></TABLE>")
+        self.assertIn("표면이자율", e["missing"]); self.assertIsNone(e["coupon"])
+
+    def test_hybrid_outstanding(self):
+        """잔액 대조: 상환 공시 반영 · 맞는 조합이 하나뿐일 때만 잔액 대조 상환 · 안 맞으면 연 배당을 내지 않음 · 스텝업 지나면 계산 안 함"""
+        from analyzer.collectors import dart_hybrid as H
+        i64 = {"rcept_no": "20230918000241", "round": "64", "face_won": 2e11, "coupon": 7.603, "pay_date": "2023-09-19", "maturity": "2053-09-19",
+               "stepup": "2026-09-19", "call_date": "2026-09-19", "redeems": []}
+        i66 = {"rcept_no": "20240905000261", "round": "66", "face_won": 2.5e11, "coupon": 6.457, "pay_date": "2024-09-06", "maturity": "2054-09-06",
+               "stepup": "2027-09-06", "call_date": "2027-09-06", "redeems": []}
+        i71 = {"rcept_no": "20260917000235", "round": "71", "face_won": 2e11, "coupon": 6.121, "pay_date": "2026-09-18", "maturity": "2056-09-18",
+               "stepup": "2029-09-18", "call_date": "2029-09-18", "redeems": ["64"]}
+        r = H.outstanding([i64, i66, i71], 4478, "2026-09-30", "2026-12-07")
+        self.assertTrue(r["ok"]); self.assertAlmostEqual(r["annual"], 2500 * 0.06457 + 2000 * 0.06121, delta=0.001)
+        self.assertEqual({x["round"]: x["status"] for x in r["rows"]}, {"64": "상환", "66": "남음", "71": "남음"})
+        r = H.outstanding([i64, i66, dict(i71, redeems=[])], 4478, "2026-09-30", "2026-12-07")   # 상환 문구가 없으면 잔액 대조로
+        self.assertTrue(r["ok"]); self.assertEqual(r["rows"][0]["status"], "상환(잔액 대조)")
+        r = H.outstanding([i64, i66, i71], 9000, "2026-09-30", "2026-12-07")
+        self.assertFalse(r["ok"]); self.assertIsNone(r["annual"]); self.assertIn("원문 확인 필요", r["note"])
+        r = H.outstanding([i66], 2490, "2027-12-31", "2027-12-31")
+        self.assertIsNone(r["annual"]); self.assertIn("스텝업", r["annual_note"]); self.assertTrue(r["rows"][0]["stepped"])
+
+    def test_hybrid_auto_in_factsheet(self):
+        """자동 읽은 회차가 재무상태표와 맞으면 연 배당에 씀(자본변동표 실제값보다 앞섬) · 수동 입력이 다 차 있으면 수동이 앞섬"""
+        import shutil
+        from analyzer import factsheet as fs
+        from analyzer.collectors import dart_hybrid as H
+        tmp = tempfile.mkdtemp(); path = os.path.join(tmp, "k.db"); shutil.copy(os.path.join(config.DATA_DIR, "analyzer.db"), path)
+        conn, code = _make_fakekolon(path)
+        P = config.periods(2026); pipeline.compute(conn, code, P)
+        docs = {"20230918000241": _hy_doc("64", 2e11, "7.603", "2053년 09월 19일", "2026년 9월 19일", "2023년 09월 19일", "시설자금 및 채무상환자금"),
+                "20240905000261": _hy_doc("66", 2.5e11, "6.457", "2054년 09월 06일", "2027년 9월 6일", "2024년 09월 06일", "채무상환자금"),
+                "20260917000235": _hy_doc("71", 2e11, "6.121", "2056년 09월 18일", "2029년 9월 18일", "2026년 09월 18일",
+                                          "제64회 사모 신종자본증권 2,000억원(금리 7.603%) 중도상환에 사용될 예정입니다.")}
+        for rc, xml in docs.items():
+            db.hyiss_add(conn, code, rc, rc[:8], "주요사항보고서(자본으로인정되는채무증권발행결정)")
+            db.hyiss_set(conn, rc, H.parse(xml), H.VERSION)
+        db.hyiss_add(conn, code, "20990101000001", "20990101", "주요사항보고서(자본으로인정되는채무증권발행결정)")   # 원문 못 받은 공시
+        h = fs.hybrid(fs.Ctx(conn, code, P))
+        self.assertAlmostEqual(h["annual"], 283.845, delta=0.001); self.assertIn("자동", h["annual_src"])
+        txt = "\n".join(fs.hybrid_lines(h, conn, code))
+        self.assertIn("| 제71회 | 2026-09-18 | 2,000 | 6.121% |", txt); self.assertIn("제64회 상환", txt)
+        self.assertIn("대조 일치", txt); self.assertIn("읽지 못한 발행 공시", txt)
+        cr = fs.criteria(fs.Ctx(conn, code, P))
+        db.hybrid_save(conn, code, {"issue_date": "2024-09-06", "balance_eok": "2500", "coupon_pct": "6.457"})
+        h2 = fs.hybrid(fs.Ctx(conn, code, P))
+        self.assertAlmostEqual(h2["annual"], 161.425, delta=0.001); self.assertIn("수동 입력표", h2["annual_src"])
+        self.assertTrue(cr["lines"])
+        conn.close()
+
+    def test_prompt_validation_news_segments(self):
+        """요청문: 검증 경고는 실행 시각과 상관없이 전부(연도 포함) · 도박 광고 뉴스 제외 · 사업부 0.0% 경고"""
+        import shutil
+        from analyzer import research, factsheet as fs
+        tmp = tempfile.mkdtemp(); path = os.path.join(tmp, "k.db"); shutil.copy(os.path.join(config.DATA_DIR, "analyzer.db"), path)
+        conn, code = _make_fakekolon(path)
+        conn.execute("DELETE FROM validation WHERE stock_code=?", (code,))
+        ins = "INSERT INTO validation (stock_code,run_at,check_no,check_name,fiscal_year,metric,level,message) VALUES (?,?,?,?,?,?,?,?)"
+        conn.execute(ins, (code, "2026-12-07 10:00:00", 2, "EPS 대조", 2024, "eps", "WARN", "차이 5%"))
+        conn.execute(ins, (code, "2026-12-07 10:00:05", 11, "가치평가 입력", None, "x", "WARN", "입력 확인"))
+        va = research._validation(conn, code)
+        self.assertTrue(any("EPS 대조 2024: 차이 5%" in x for x in va)); self.assertTrue(any("가치평가 입력: 입력 확인" in x for x in va))
+        conn.execute("INSERT INTO news (stock_code, published, title, press) VALUES (?,?,?,?)", (code, "2026-12-01", "온라인카지노 추천 www.x.com", ""))
+        conn.execute("INSERT INTO news (stock_code, published, title, press) VALUES (?,?,?,?)", (code, "2026-12-02", "코오롱인더 아라미드 증설", "언론"))
+        nw = "\n".join(research._news(conn, code, "2026-11-01"))
+        self.assertIn("아라미드", nw); self.assertNotIn("카지노", nw)
+        from analyzer import segments
+        orig = segments.mix_history
+        try:
+            segments.mix_history = lambda c, k: [{"as_of": "2025-12-31", "name": "필름/전자재료군", "pct": 6.0},
+                                                 {"as_of": "2026-06-30", "name": "필름/전자재료군", "pct": 0.0},
+                                                 {"as_of": "2026-06-30", "name": "산업자재군", "pct": 49.0},
+                                                 {"as_of": "2026-09-30", "name": "필름/전자재료군", "pct": 0.0},
+                                                 {"as_of": "2026-09-30", "name": "산업자재군", "pct": 50.0}]
+            j = fs.segment_jumps(conn, code)
+        finally:
+            segments.mix_history = orig
+        self.assertEqual(len(j), 1); self.assertIn("'필름/전자재료군' 0.0%(2026-09-30) — 예전 2025-12-31 6.0%", j[0])
+        conn.close()
+
     def test_v42_prompt_parts_and_v41_kept(self):
         """v4.2: 역할 3개·대조·후속(템플릿 문구 그대로, 앱이 채운 숫자) · v4.1은 기존 그대로 · DB는 읽기만"""
         import shutil
@@ -2379,6 +2471,26 @@ def _make_fake077(path):
     db.put_fact(conn, code, 2026, "acc_op", 196 * E, period="Q3", unit="원", basis="CFS", source="DART", source_ref="Q3")
     conn.commit()
     return conn, code
+
+
+def _hy_doc(rnd, face, coupon, maturity, stepup, pay, purpose, correction=False):
+    """DART 신종자본증권 발행 공시 본문 XML 흉내(대문자 TABLE·TR·TD·TE — 실제 원문 구조, 2026-09-17 코오롱인더 공시 표에서 줄만 옮김)"""
+    def tr(*cells):
+        return "<TR>" + "".join(f"<TD>{c}</TD>" if i == 0 else f"<TE>{c}</TE>" for i, c in enumerate(cells)) + "</TR>"
+    head = ""
+    if correction:
+        head = "<TABLE>" + tr("정정사항", "정정전", "정정후") + tr("4. 사채의 이율 - 표면이자율 (%)", "9.999", coupon) + \
+               tr("1. 사채의 종류", "회차", "99") + "</TABLE>"
+    body = "<TABLE>" + tr("1. 사채의 종류", "회차", rnd, "종류", "무기명식 이권부 무보증 후순위사채 (채권형 신종자본증권)") + \
+        tr("2. 사채의 권면(전자등록)총액 (원)", f"{int(face):,}") + tr("4. 사채의 이율", "표면이자율 (%)", coupon) + tr("만기이자율 (%)", "-") + \
+        tr("5. 사채만기일(기간)", maturity, "30년") + \
+        tr("금리상향조정(Step up)조건 등<BR/>이자율 조정 조건", f"(가) 최초이자율 연 {coupon}%. (나) 본 사채의 이자율은 (i) 본 사채의 발행일로부터 "
+           f"3년째 되는 날인 {stepup}(이하 \"이자율조정일1\"이라 한다), (ii) ...") + \
+        tr("7. 원금상환방법", "조기상환 가능시점ㆍ조건<BR/>및 방법", "(가) 사채권자는 중도상환을 요구할 수 없다. (나) 발행회사는 (i) 본 사채의 발행일로부터 "
+           "3년이 경과한 날 및 그 이후 도래하는 각 이자지급일 ...") + \
+        tr("10. 청약일", pay) + tr("11. 납입일", pay) + tr("19. 기타 투자판단에 참고할 사항") + "</TABLE>" + \
+        f"<P>【조달자금의 구체적 사용 목적】</P><P>본 사채는 재무건전성 개선(자본 확충)을 목적으로 발행하며, {purpose}</P>"
+    return f'<?xml version="1.0" encoding="utf-8"?><DOCUMENT>{head}{body}</DOCUMENT>'
 
 
 def _make_fakekolon(path, hybrid=True):

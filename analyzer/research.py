@@ -9,6 +9,7 @@
 리서치 참고자료이며 투자자문이 아님
 """
 import datetime as dt
+import re
 
 from . import db
 
@@ -394,23 +395,32 @@ def _disclosures(conn, code, since):
     return out or ["(최근 6개월 공시 기록 없음 — DART 키가 없거나 아직 받지 않음)"]
 
 
+_SPAM = re.compile(r"카지노|바카라|토토|슬롯|먹튀|홀덤|파워볼|https?://|www\.|\.(com|net|xyz|top)\b", re.I)
+
+
 def _news(conn, code, since):
+    """최근 뉴스 제목. 광고·도박 글(카지노·토토·주소가 든 제목)은 뺌(2026-12-07 — 요청문에 섞여 들어간 것을 확인)"""
     out = [f"- {str(r['published'])[:10]} {r['title']}{(' · ' + r['press']) if r['press'] else ''}"
-           for r in conn.execute("SELECT published, title, press FROM news WHERE stock_code=? AND published>=? ORDER BY published DESC LIMIT 20",
-                                 (code, since))]
+           for r in conn.execute("SELECT published, title, press FROM news WHERE stock_code=? AND published>=? ORDER BY published DESC LIMIT 60",
+                                 (code, since)) if not _SPAM.search(r["title"] or "")][:20]
     return out or ["(최근 3개월 뉴스 기록 없음)"]
 
 
 def _validation(conn, code):
-    r = conn.execute("SELECT MAX(run_at) t FROM validation WHERE stock_code=?", (code,)).fetchone()
-    if not r or not r["t"]:
-        return []
+    """지금 검증 표의 경고·실패 전부(연도 포함). 예전에는 가장 늦은 실행 시각 줄만 골라, 가치평가 점검(11·12번)이 뒤에 다시 쓰면
+    EPS·정정 경고가 빠졌음(2026-12-07 수정 — validate.run이 회사별로 지우고 새로 쓰므로 표에는 최신 결과만 있음)"""
+    groups = {}
+    for x in conn.execute("SELECT level, check_name, fiscal_year, message FROM validation WHERE stock_code=? AND level IN ('WARN','FAIL') "
+                          "ORDER BY CASE level WHEN 'FAIL' THEN 0 ELSE 1 END, check_no, fiscal_year DESC", (code,)):
+        yr = f" {x['fiscal_year']}" if x["fiscal_year"] else ""
+        line = f"- [{x['level']}] {x['check_name']}{yr}: {x['message']}"[:240]
+        g = groups.setdefault((x["level"], x["check_name"]), [])
+        if line not in g:
+            g.append(line)
     out = []
-    for x in conn.execute("SELECT level, check_name, message FROM validation WHERE stock_code=? AND run_at=? AND level IN ('WARN','FAIL')", (code, r["t"])):
-        line = f"- [{x['level']}] {x['check_name']}: {x['message']}"[:220]
-        if line not in out:
-            out.append(line)
-    return out[:8]
+    for (lv, nm), g in groups.items():           # 항목마다 최근 3줄까지(한 항목이 다른 경고를 밀어내지 않게)
+        out += g[:3] + ([f"  - [{lv}] {nm} 같은 경고 {len(g) - 3}건 더(앱 '검증' 화면에서 전부 확인)"] if len(g) > 3 else [])
+    return out
 
 
 def _good6(conn, code, P):
@@ -774,4 +784,11 @@ def build_v42(conn, code, P, tab="P", why="", today=None):
     parts.append({"key": "fol", "title": "후속 템플릿", "text": follow})
     for i, (key, tag, label) in enumerate(ROLES):
         parts[i]["title"] = f"조사 {'①②③'[i]} {label}"
-    return {"version": VERSION42, "parts": parts}
+    from .collectors import dart_hybrid
+    a = h.get("auto") or {}
+    hy = {"rows": [{k: r.get(k) for k in ("round", "pay_date", "face_won", "coupon", "annual_eok", "stepup", "call_date", "call_basis",
+                                          "maturity", "status", "why", "rcept_no", "missing", "stepped")} for r in a.get("rows") or []],
+          "note": a.get("note"), "annual_note": a.get("annual_note"), "annual": h["annual"], "annual_src": h["annual_src"],
+          "balance": h["balance"], "balance_when": h["balance_when"], "has": h["has"], "guide": dart_hybrid.GUIDE,
+          "bad": [{"rcept_no": r["rcept_no"], "report_nm": r["report_nm"], "error": r["error"]} for r in h.get("auto_bad") or []]}
+    return {"version": VERSION42, "parts": parts, "hybrid_auto": hy}

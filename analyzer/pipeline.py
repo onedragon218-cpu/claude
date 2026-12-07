@@ -441,6 +441,13 @@ def collect(conn, code, P, stats, offline=False, fresh=False):
         except Exception as e:        # noqa: BLE001 — 보조 자료라 실패해도 분석은 계속
             stats.notes.append(f"원문 주석 보충 실패: {type(e).__name__}: {e}")
 
+    # 4-3) 신종자본증권 발행 공시(회차·금리·스텝업·콜·상환 대상) — 재무상태표에 신종자본증권이 있는 회사만(2026-12-07)
+    if has_key:
+        try:
+            ensure_hybrid(conn, code, stats, corp_fn=_corp, allow_fetch=True)
+        except Exception as e:        # noqa: BLE001 — 보조 자료라 실패해도 분석은 계속
+            stats.notes.append(f"신종자본증권 공시 수집 실패: {type(e).__name__}: {e}")
+
     # 5-0) 10년 연말 주가 — 키움 한 출처로 수정주가·수정 전 가격을 함께(2026-11-28 전수 점검 C1·C3). 한 달마다, 또는 수정 전 가격이 빠진 해가 있으면
     if not offline and price_history_due(conn, code, P):
         refresh_price_history(conn, code, P, stats)
@@ -900,6 +907,49 @@ def ensure_doc_da(conn, code, P, stats, allow_fetch=True):
             why(y, "원문 주석 값을 넣었지만 대표값으로 고르지 못함")
 
 
+def has_hybrid_evidence(conn, code):
+    """재무상태표 신종자본증권·자본변동표 이익분배금·수동 입력·발행 공시 제목 중 하나라도 있으면 True"""
+    from .collectors import dart_hybrid
+    if conn.execute("SELECT 1 FROM observations WHERE stock_code=? AND metric IN ('acc_hybrid','acc_hybrid_dist') AND value<>0 LIMIT 1",
+                    (code,)).fetchone():
+        return True
+    if conn.execute("SELECT 1 FROM hybrid_manual WHERE stock_code=? LIMIT 1", (code,)).fetchone():
+        return True
+    return any(dart_hybrid.is_hybrid_title(r["title"]) for r in conn.execute("SELECT title FROM events WHERE stock_code=?", (code,)))
+
+
+def ensure_hybrid(conn, code, stats=None, corp_fn=None, allow_fetch=True):
+    """신종자본증권 발행 공시 목록(7일마다) → 원문(없을 때만 받음) → 건별 조건 읽기(규칙 버전이 바뀌면 보관본 다시 읽음)"""
+    from .collectors import dart_hybrid as H
+    if allow_fetch and corp_fn and has_hybrid_evidence(conn, code) and \
+            not db.fetched_recently(conn, "dart_hybrid", code, 7, ok_only=True):
+        try:
+            if stats:
+                stats.req("OpenDART")
+            lst = dart.fetch_disclosures(corp_fn(), "20100101", pblntf_ty="B", max_pages=10)
+            hits = [d for d in lst if H.is_hybrid_title(d.get("report_nm"))]
+            for d in hits:
+                db.hyiss_add(conn, code, d["rcept_no"], d.get("rcept_dt"), (d.get("report_nm") or "").strip())
+            db.log_fetch(conn, "dart_hybrid", code, code, True, len(hits), f"주요사항보고서 {len(lst)}건 중 신종자본증권 발행 {len(hits)}건")
+        except dart.DartUnavailable as e:
+            db.log_fetch(conn, "dart_hybrid", code, code, False, 0, str(e)[:200])
+    for d in db.hyiss_list(conn, code):
+        if d["parse_ver"] == H.VERSION and not (d["error"] or "").startswith("원문"):
+            continue
+        try:
+            xml = H.load(code, d["rcept_no"], allow_fetch)
+            if stats and allow_fetch:
+                stats.req("OpenDART")
+            db.hyiss_set(conn, d["rcept_no"], H.parse(xml), H.VERSION)
+        except H.NotStored:
+            continue
+        except dart.DartUnavailable as e:
+            db.hyiss_set(conn, d["rcept_no"], None, None, f"원문 받기 실패: {e}"[:200])
+        except Exception as e:        # noqa: BLE001 — 한 건이 안 읽혀도 나머지는 계속
+            db.hyiss_set(conn, d["rcept_no"], None, H.VERSION, f"읽기 실패: {type(e).__name__}: {e}"[:200])
+    conn.commit()
+
+
 def check_disclosures(conn, code, lst):
     """공시 목록을 저장하고, 이미 쓰고 있는 보고서에 대해 새 정정 공시가 있으면 그 연도를 돌려준다."""
     stale = set()
@@ -1213,6 +1263,10 @@ def recalc_one(conn, code, P, has_key=None):
             ensure_doc_da(conn, code, P, Stats(), allow_fetch=False)
         except Exception:             # noqa: BLE001
             pass
+    try:                              # 신종자본증권 공시: 보관 원문만 새 규칙으로 다시 읽음(인터넷 없음)
+        ensure_hybrid(conn, code, None, allow_fetch=False)
+    except Exception:                 # noqa: BLE001
+        pass
     if price_history_due(conn, code, P):
         refresh_price_history(conn, code, P)
     validate.validate_accounts(conn, code, P)

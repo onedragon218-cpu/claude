@@ -91,6 +91,13 @@ CREATE TABLE IF NOT EXISTS hybrid_manual (
   stepup_date TEXT, call_date TEXT, rcept_no TEXT, memo TEXT, updated_at TEXT
 );
 CREATE INDEX IF NOT EXISTS ix_hybrid_code ON hybrid_manual(stock_code);
+-- 신종자본증권 발행 공시에서 자동으로 읽은 건별 조건(collectors.dart_hybrid). 원문은 data/raw/<종목>/hybrid_<접수번호>.xml.gz
+CREATE TABLE IF NOT EXISTS hybrid_issues (
+  rcept_no TEXT PRIMARY KEY, stock_code TEXT NOT NULL, rcept_dt TEXT, report_nm TEXT,
+  round TEXT, kind TEXT, face_won REAL, coupon REAL, maturity TEXT, stepup TEXT, call_years INTEGER, call_date TEXT,
+  call_basis TEXT, pay_date TEXT, redeems TEXT, purpose TEXT, missing TEXT, parse_ver INTEGER, error TEXT, updated_at TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_hyiss_code ON hybrid_issues(stock_code);
 """
 
 
@@ -513,3 +520,41 @@ def hybrid_delete(conn, code, row_id):
     n = conn.execute("DELETE FROM hybrid_manual WHERE id=? AND stock_code=?", (int(row_id), code)).rowcount
     conn.commit()
     return n
+
+
+# ---------------------------------------------------------------- 신종자본증권 발행 공시(자동)
+HYISS_FIELDS = ("round", "kind", "face_won", "coupon", "maturity", "stepup", "call_years", "call_date", "call_basis",
+                "pay_date", "redeems", "purpose", "missing")
+
+
+def hyiss_add(conn, code, rcept_no, rcept_dt, report_nm):
+    conn.execute("INSERT OR IGNORE INTO hybrid_issues (rcept_no, stock_code, rcept_dt, report_nm, error, updated_at) VALUES (?,?,?,?,?,?)",
+                 (rcept_no, code, rcept_dt, report_nm, "원문 아직 안 받음", now()))
+
+
+def hyiss_set(conn, rcept_no, parsed, ver, error=None):
+    vals = [",".join(parsed.get(k) or []) if k in ("redeems", "missing") else parsed.get(k) for k in HYISS_FIELDS] if parsed else [None] * len(HYISS_FIELDS)
+    conn.execute(f"UPDATE hybrid_issues SET {', '.join(k + '=?' for k in HYISS_FIELDS)}, parse_ver=?, error=?, updated_at=? WHERE rcept_no=?",
+                 (*vals, ver, error, now(), rcept_no))
+
+
+def hyiss_list(conn, code):
+    out = []
+    for r in conn.execute("SELECT * FROM hybrid_issues WHERE stock_code=? ORDER BY rcept_dt, rcept_no", (code,)):
+        d = dict(r)
+        d["redeems"] = [x for x in (d["redeems"] or "").split(",") if x]
+        d["missing"] = [x for x in (d["missing"] or "").split(",") if x]
+        out.append(d)
+    return out
+
+
+def hyiss_latest(conn, code):
+    """회차별로 가장 마지막 접수번호(정정 공시 반영) 1건씩. 회차를 못 읽은 공시는 따로 돌려줌"""
+    best, bad = {}, []
+    for d in hyiss_list(conn, code):
+        if not d["round"]:
+            bad.append(d)
+            continue
+        if d["round"] not in best or d["rcept_no"] > best[d["round"]]["rcept_no"]:
+            best[d["round"]] = d
+    return list(best.values()), bad
