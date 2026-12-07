@@ -1126,6 +1126,39 @@ class T(unittest.TestCase):
         self.assertEqual(db.hybrid_delete(conn, code, rid), 1); self.assertEqual(len(db.hybrid_list(conn, code)), 1)
         conn.close()
 
+    def test_news_google_429_is_throttle_not_breakage(self):
+        """구글 뉴스 HTTP 429 = 일시 차단: 쉬는 동안 요청 안 보냄 · 출처 경보 대신 '일시 차단' 표시 · 3일 넘게 성공이 없으면 그때 경보"""
+        import datetime as _dt, io, urllib.error
+        from unittest import mock
+        from analyzer import sourcehealth
+        from analyzer.collectors import news
+        news._GOOGLE["pause_until"] = None
+        err = urllib.error.HTTPError("https://news.google.com/rss/search?q=x", 429, "Too Many Requests", {"Retry-After": "120"}, io.BytesIO(b""))
+        calls = []
+        def boom(*a, **k):
+            calls.append(1); raise err
+        with mock.patch("urllib.request.urlopen", boom):
+            with self.assertRaises(news.NewsRateLimited) as cm:
+                news.google("삼성전자", _dt.date.today() - _dt.timedelta(days=3))
+            self.assertIn("일시 차단", str(cm.exception)); self.assertIsNotNone(news.google_paused())
+            with self.assertRaises(news.NewsRateLimited):
+                news.google("팬오션", _dt.date.today() - _dt.timedelta(days=3))
+        self.assertEqual(len(calls), 1)                      # 쉬는 동안은 요청을 보내지 않음
+        news._GOOGLE["pause_until"] = None
+        tmp = tempfile.mkdtemp(); conn = db.connect(os.path.join(tmp, "s.db"))
+        now = _dt.datetime(2026, 12, 7, 12, 0)
+        ins = "INSERT INTO fetch_log (source,key,stock_code,fetched_at,ok,n_items,note) VALUES (?,?,?,?,?,?,?)"
+        conn.execute(ins, ("canary", "뉴스", "005930", "2026-12-07 11:00:00", 0, 0, "NewsUnavailable: 구글: " + str(cm.exception)))
+        conn.execute(ins, ("news", "000020", "000020", "2026-12-06 10:00:00", 1, 5, None))
+        st = sourcehealth.status(conn, now)
+        row = next(r for r in st["rows"] if r["name"] == "뉴스")
+        self.assertIsNone(row["alarm"]); self.assertIn("일시 차단", row["throttled"])
+        conn.execute("DELETE FROM fetch_log WHERE source='news'")
+        conn.execute(ins, ("news", "000020", "000020", "2026-12-03 10:00:00", 0, 0, "구글: " + str(cm.exception)))
+        row = next(r for r in sourcehealth.status(conn, now)["rows"] if r["name"] == "뉴스")
+        self.assertIn("3일 넘게", row["alarm"])
+        conn.close()
+
     def test_hybrid_doc_parse(self):
         """신종자본증권 발행 공시 원문(DART 표) → 회차·권면·금리·만기·스텝업·콜·납입일·상환 대상. 정정 공시는 본문(마지막 줄)을 씀"""
         from analyzer.collectors import dart_hybrid as H

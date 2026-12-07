@@ -12,6 +12,7 @@ import html
 import json
 import os
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -23,6 +24,26 @@ UA = "corp-analyzer/1.0 (personal research)"
 
 class NewsUnavailable(Exception):
     pass
+
+
+class NewsRateLimited(NewsUnavailable):
+    """출처가 '요청이 너무 많다'며 잠시 막음(HTTP 429). 출처 고장이 아님 — 쉬었다가 다시 시도(2026-12-07)"""
+
+
+GOOGLE_GAP = 1.0          # 구글 뉴스 요청 사이 쉬는 초(한꺼번에 몰아 보내면 429로 막힘)
+GOOGLE_PAUSE_MIN = 30     # 429를 받으면 이 분 동안 구글 뉴스 요청을 보내지 않음(응답에 Retry-After가 있으면 그 값)
+_GOOGLE = {"pause_until": None, "last": 0.0}
+
+
+def google_paused():
+    """구글 뉴스를 쉬는 중이면 다시 시도할 시각(datetime), 아니면 None"""
+    t = _GOOGLE["pause_until"]
+    return t if t and t > dt.datetime.now() else None
+
+
+def _rate_limited_msg(until):
+    return (f"구글 뉴스가 요청이 많다며 잠시 막음(HTTP 429, 일시 차단) — 출처 고장 아님, {until:%H:%M} 뒤 자동으로 다시 시도"
+            " · 네이버 뉴스 API 키를 넣으면 구글을 거의 쓰지 않음")
 
 
 class NaverAuthError(NewsUnavailable):
@@ -94,6 +115,14 @@ def _get(url, headers=None):
                    if e.code == 401 else
                    "네이버 API 권한 없음(403" + (f",{body}" if body else "") + ") — 네이버 개발자센터 내 애플리케이션 → API 설정에 '검색' 추가")
             raise NaverAuthError(why) from None
+        if e.code == 429 and "news.google.com" in url:
+            try:
+                wait = max(60, min(6 * 3600, int(e.headers.get("Retry-After") or 0)))
+            except (TypeError, ValueError):
+                wait = 0
+            until = dt.datetime.now() + dt.timedelta(seconds=wait or GOOGLE_PAUSE_MIN * 60)
+            _GOOGLE["pause_until"] = until
+            raise NewsRateLimited(_rate_limited_msg(until)) from None
         raise NewsUnavailable(f"뉴스 접속 실패: HTTP {e.code}{body}") from None
     except Exception as e:
         raise NewsUnavailable(f"뉴스 접속 실패: {e}") from e
@@ -141,6 +170,12 @@ def google(query, since, until=None):
         end = (start.replace(day=28) + dt.timedelta(days=4)).replace(day=1)
         q = f"{query} after:{start.isoformat()} before:{min(end, until + dt.timedelta(days=1)).isoformat()}"
         url = "https://news.google.com/rss/search?" + urllib.parse.urlencode({"q": q, "hl": "ko", "gl": "KR", "ceid": "KR:ko"})
+        if google_paused():                       # 막힌 동안은 요청을 보내지 않음(계속 보내면 더 오래 막힘)
+            raise NewsRateLimited(_rate_limited_msg(google_paused()))
+        gap = GOOGLE_GAP - (time.time() - _GOOGLE["last"])
+        if gap > 0:
+            time.sleep(gap)
+        _GOOGLE["last"] = time.time()
         n += 1
         try:
             root = ET.fromstring(_get(url))

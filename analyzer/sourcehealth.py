@@ -24,7 +24,9 @@ SOURCES = [
     ("기업개요(WiseReport·DART)", [("profile_wr", None), ("profile_dart", None)]),
 ]
 # 실패로 세지 않을 메모(자료가 원래 없는 경우)
-NOT_FAIL = re.compile(r"없음|아직|미공시|추정치|해당 없|공시 전|재무제표가 없는|오늘은|파일이 존재하지 않|조회된 데이타가 없|<status>01[34]</status>")
+NOT_FAIL = re.compile(r"없음|아직|미공시|추정치|해당 없|공시 전|재무제표가 없는|오늘은|파일이 존재하지 않|조회된 데이타가 없|<status>01[34]</status>|HTTP 429|일시 차단")
+THROTTLED = re.compile(r"HTTP 429|일시 차단")
+THROTTLE_DAYS = 3        # 일시 차단만 이어지고 이 날수 동안 성공이 한 번도 없으면 그때는 경보(2026-12-07)
 
 
 def _is_fail(r):
@@ -91,7 +93,16 @@ def status(conn, now=None):
                "last_fail": last_fail["note"][:160] if last_fail and last_fail.get("note") else None,
                "canary": None if not can else {"ok": bool(can["ok"]), "at": can["fetched_at"], "note": can["note"]}}
         why = None
-        if can and not can["ok"] and can["fetched_at"] >= d1:
+        thr = [r for r in recs if not r["ok"] and THROTTLED.search(str(r["note"] or ""))]
+        can_thr = bool(can and not can["ok"] and THROTTLED.search(str(can["note"] or "")))
+        row["throttled"] = (can["note"] if can_thr else (thr[-1]["note"] if thr and thr[-1]["fetched_at"] >= d1 else None))
+        d3 = (now - dt.timedelta(days=THROTTLE_DAYS)).strftime("%Y-%m-%d %H:%M:%S")
+        real_ok = max((r["fetched_at"] for r in recs if r["ok"]), default=None)
+        if (thr or can_thr) and not (real_ok and real_ok >= d3) and min([r["fetched_at"] for r in thr] + ([can["fetched_at"]] if can_thr else [])) < d3:
+            why = f"{THROTTLE_DAYS}일 넘게 일시 차단(HTTP 429)만 이어지고 성공이 없음 — 요청을 줄이거나 다른 출처(네이버 키)를 써야 함"
+        elif can_thr:
+            why = None                              # 일시 차단: 고장 아님 → 경보 대신 '출처 상태'에 표시만
+        elif can and not can["ok"] and can["fetched_at"] >= d1:
             why = f"시험 수집(삼성전자) 실패 — {can['note'] or ''}"[:200]
         elif len(r1) >= 3 and ok1 == 0:
             why = f"최근 24시간 {len(r1)}번 모두 실패"
