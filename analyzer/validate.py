@@ -53,6 +53,21 @@ def validate_accounts(conn, code, P):
     conn.commit()
 
 
+_EXTRA_LABEL = {"acc_pretax": "법인세차감전순이익", "acc_tax": "법인세비용", "acc_dep": "감가상각비", "acc_amort": "무형자산상각비",
+                "acc_rou_dep": "사용권자산상각비", "acc_da_total": "감가상각비·상각비 합계", "acc_capex_ppe": "유형자산 취득(설비투자)",
+                "acc_capex_int": "무형자산 취득", "acc_int_paid": "이자 지급(영업활동)", "acc_int_paid_fin": "이자 지급(재무활동)",
+                "acc_lease_face": "리스부채", "acc_lease_xbrl": "리스부채(주석)", "acc_hybrid": "신종자본증권",
+                "acc_hybrid_dist": "신종자본증권 이익분배금", "acc_hybrid_paid": "신종자본증권 이자 지급", "acc_debt_cur": "유동 차입금·사채",
+                "acc_stfin": "단기금융자산", "acc_cash_only": "현금성자산", "ebitda_wr": "EBITDA(WiseReport)"}
+
+
+def metric_label(m):
+    """내부 이름(acc_op 등) → 사람이 읽는 이름(영업이익). 계정은 config.ACCOUNTS, 지표는 config.METRIC_NAME"""
+    import re as _re
+    nm = config.ACCOUNTS.get(m) or config.METRIC_NAME.get(m) or _EXTRA_LABEL.get(m)
+    return _re.sub(r"\((원|%|배|주)\)$", "", nm).strip() if nm else m
+
+
 def run(conn, code, P):
     run_at = db.now()
     conn.execute("DELETE FROM validation WHERE stock_code=?", (code,))   # 최신 검사 결과만 유지
@@ -211,7 +226,7 @@ def run(conn, code, P):
         d = _rel(r["mn"], r["mx"])
         if d and d > TOL:
             add(10, "출처 간 불일치", r["fiscal_year"], r["metric"], "WARN",
-                f"{config.METRIC_NAME.get(r['metric'], r['metric'])}" + (f" {r['period']}" if r["period"] != "FY" else "") +
+                f"{metric_label(r['metric'])}" + (f" {r['period']}" if r["period"] != "FY" else "") +
                 (f" 보고서·출처별 값 {r['mn'] / 1e8:,.0f}억 ~ {r['mx'] / 1e8:,.0f}억" if r["metric"].startswith("acc_") and max(abs(r["mn"]), abs(r["mx"])) >= 1e8
                  else f" 보고서·출처별 값 {r['mn']:,.0f} ~ {r['mx']:,.0f}") + f" (차이 {d:.1%}, 후속 보고서 재작성 가능)")
     # 13 ROE·ROA를 FnGuide Financial Highlight 실적 값과 맞춰 보기(같은 정의 — 평균 자산·평균 지배자본). 2026-11-25

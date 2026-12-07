@@ -1159,6 +1159,13 @@ class T(unittest.TestCase):
         self.assertIn("3일 넘게", row["alarm"])
         conn.close()
 
+    def test_validate_metric_label(self):
+        """검증 문구에 내부 이름(acc_op) 대신 사람이 읽는 이름"""
+        from analyzer import validate
+        self.assertEqual(validate.metric_label("acc_op"), "영업이익")
+        self.assertNotIn("acc_", validate.metric_label("acc_pretax")); self.assertNotIn("acc_", validate.metric_label("acc_revenue"))
+        self.assertEqual(validate.metric_label("없는이름"), "없는이름")
+
     def test_hybrid_doc_parse(self):
         """신종자본증권 발행 공시 원문(DART 표) → 회차·권면·금리·만기·스텝업·콜·납입일·상환 대상. 정정 공시는 본문(마지막 줄)을 씀"""
         from analyzer.collectors import dart_hybrid as H
