@@ -1166,6 +1166,24 @@ class T(unittest.TestCase):
         self.assertNotIn("acc_", validate.metric_label("acc_pretax")); self.assertNotIn("acc_", validate.metric_label("acc_revenue"))
         self.assertEqual(validate.metric_label("없는이름"), "없는이름")
 
+    def test_v42_review_fixes(self):
+        """AI 대조 검토 반영(2026-12-08): 컨센서스 3개월 변화가 판정 기준 줄과 '컨센서스 변화' 절에서 같은 값 · 판정 연도 내년 고정 ·
+        최저 추정 빈칸이면 보류 · 현금이자 보상배율 이름 · 잉여현금 두 줄 · 두 적정가 방식 차이"""
+        import shutil, datetime as _dt
+        from analyzer import research
+        tmp = tempfile.mkdtemp(); path = os.path.join(tmp, "k.db"); shutil.copy(os.path.join(config.DATA_DIR, "analyzer.db"), path)
+        conn, code = _make_fakekolon(path)
+        P = config.periods(2026); pipeline.compute(conn, code, P)
+        for d, v in [("2026-08-29", 2780), ("2026-09-30", 2700), ("2026-11-28", 2600), ("2026-12-03", 2453)]:
+            conn.execute("INSERT INTO consensus_history (stock_code,target_year,metric,value,as_of,provider) VALUES (?,?,?,?,?,?)",
+                         (code, 2026, "op_income", v, d, "WR"))
+        t = research.build_v42(conn, code, P, "P", "x", _dt.date(2026, 12, 8))["parts"][0]["text"]
+        self.assertIn("3개월 전 2,700(2026-09-30) -9.1%", t); self.assertIn("영업이익 2026E -9.1%", t)
+        self.assertIn("**2027E -22%**(판정 연도 = 내년 2027E로 고정) · 참고만: 2026E -58%", t)
+        self.assertIn("'보류'로 적을 것", t); self.assertIn("현금이자 보상배율(영업이익 ÷ 현금흐름표 이자 지급액)", t)
+        self.assertIn("설비 기준(영업현금흐름 − 유형자산 취득) 1,600억", t); self.assertIn("두 방식 차이", t)
+        conn.close()
+
     def test_hybrid_doc_parse(self):
         """신종자본증권 발행 공시 원문(DART 표) → 회차·권면·금리·만기·스텝업·콜·납입일·상환 대상. 정정 공시는 본문(마지막 줄)을 씀"""
         from analyzer.collectors import dart_hybrid as H

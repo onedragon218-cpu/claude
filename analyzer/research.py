@@ -215,27 +215,34 @@ def _consensus(conn, code, P):
                  f"{_n(g('roe'), 1, '%')} | {ntxt} | {anyr['as_of']} · {anyr['provider']} |")
     fs = sorted({(F.get((y, 'eps')) or (None, None))[1] for y in ys} - {None})
     L.append(f"- [보정] = 원래 값 × 앱 보정계수(컨센서스 실제 달성률 가운데값 0.83, 3개월 사이 5% 넘게 하향이면 0.73)" + (f" · {'; '.join(fs)[:200]}" if fs else ""))
-    # 변화: 영업이익·EPS 컨센서스가 3·6·12개월 전보다 얼마나 바뀌었나(consensus_history)
-    today = dt.date.today()
+    # 변화: 영업이익·EPS 컨센서스가 3·6·12개월 전보다 얼마나 바뀌었나. 판정 기준 4번째 줄·보정계수와 같은 계산(report.consensus_trend:
+    # 월말 값끼리 비교)을 씀 — 예전엔 여기만 '오늘 − 90일' 방식이라 같은 요청문 안에서 숫자가 달랐음(2026-12-08 수정)
+    from .report import consensus_trend
     ch = []
+    try:
+        tr = consensus_trend(conn, code, P)
+    except Exception:          # noqa: BLE001
+        tr = {}
     for y in (cy, cy + 1):
         for k, nm in (("op_income", "영업이익"), ("eps", "EPS")):
-            hist = [dict(r) for r in conn.execute("SELECT as_of, value FROM consensus_history WHERE stock_code=? AND target_year=? AND metric=? "
-                                                  "AND value IS NOT NULL ORDER BY as_of", (code, y, k))]
-            if len(hist) < 2:
+            ser = (tr.get("series") or {}).get(f"{y}:{k}") or []
+            it = next((x for x in tr.get("summary") or [] if x["year"] == y and x["metric"] == k), None)
+            if not it or len(ser) < 2:
                 continue
-            now = hist[-1]
+            idx = {m_: (d_, v_) for m_, d_, v_ in ser}
+            lm = ser[-1][0]
             parts = []
             for mth in (3, 6, 12):
-                lim = (today - dt.timedelta(days=30 * mth)).isoformat()
-                old = next((h for h in reversed(hist) if h["as_of"] <= lim), None)
-                if old and old["value"]:
-                    parts.append(f"{mth}개월 전 {_n(old['value'])}({(now['value'] / old['value'] - 1) * 100:+.0f}%)" if old["value"] > 0
-                                 else f"{mth}개월 전 {_n(old['value'])}")
+                t_ = int(lm[:4]) * 12 + int(lm[5:]) - 1 - mth
+                old = idx.get(f"{t_ // 12:04d}-{t_ % 12 + 1:02d}")
+                if not old:
+                    continue
+                pc, tag = it["ch"].get(mth), it["tag"].get(mth)
+                parts.append(f"{mth}개월 전 {_n(old[1])}({old[0]})" + (f" {pc:+.1f}%" if pc is not None else "") + (f" {tag}" if tag else ""))
             if parts:
-                ch.append(f"- {y}E {nm}: 지금 {_n(now['value'])}({now['as_of']}) ← " + ", ".join(parts))
+                ch.append(f"- {y}E {nm}: 지금 {_n(it['value'])}({it['as_of']}) ← " + ", ".join(parts))
     if ch:
-        L += ["", "컨센서스 변화(영업이익 억원 · EPS 원):"] + ch
+        L += ["", "컨센서스 변화(영업이익 억원 · EPS 원 · 월말 값끼리 비교, 판정 기준 4번째 줄과 같은 계산):"] + ch
     return L
 
 
@@ -502,7 +509,7 @@ def _known(conn, code, P, today, x=None):
     flags = consensus_flags(conn, code, P, nd)
     rem = _remaining(conn, code, P)
     seg = f"- 사업부 구성: {_segments(conn, code)}"
-    L = ["### 생존·빚 (먼저 확인)"] + surv
+    L = ["### 생존·빚 (먼저 확인)"] + ([ln.replace("이자보상배율", "현금이자 보상배율") for ln in surv] if x else surv)
     if x:
         L += ["", "### 기준 자료 — 주식 수 (앱 계산의 기준 · v4.2)"] + x["shares"]
         L += ["", "### 기준 자료 — 순차입금 세 가지와 만기"] + x["nd"] + [x["maturity"]]
@@ -663,6 +670,11 @@ COMMON_HEAD = """───── 공통 머리말 시작 ─────
 - 원문을 확인하지 않은 항목에는 올림·내림 판정을 하지 말고 '판정 보류'로 적을 것.
 - 사실과 의견(전망)을 구분하고, 정책·규제는 현재 단계(발의/통과/시행일)를 적을 것.
 - 후속 프롬프트는 쓰지 말 것(대조 단계에서 만든다).
+- 고객 비중·제품 비중·가동률은 분기·사업보고서 원문 수치만 쓰고 연결/별도 기준을 적을 것. 블로그·커뮤니티 수치는 쓰지 말 것.
+- 기간이 다른 수치(9개월 누적 vs 12개월)는 같은 기간으로 맞춘 뒤 비교할 것.
+- 앱 적정가(이익 × 10 × 앱 보정계수)와 비교하는 이익에는 같은 보정계수를 적용할 것.
+- 인수·계약·증설 같은 외부 사건은 발표일과 완료일을 1차 출처로 적고, 끝난 일인지 진행 중인지 표시할 것.
+- 판정 기준의 입력값이 비어 있거나 원문으로 확인하지 못하면 임의로 판정하지 말고 '보류'로 적을 것.
 - 리서치 참고자료이며 투자자문이 아님.
 ───── 공통 머리말 끝 ─────"""
 

@@ -271,12 +271,13 @@ def ttm(c):
         (v(y, "acc_int_paid", p) or 0) + (v(y, "acc_int_paid_fin", p) or 0)
     da = lambda y, p: standards.da_amount(lambda yy, k: v(yy, k, p), y)[0]
     fcf = lambda y, p: None if v(y, "acc_ocf", p) is None or v(y, "acc_capex_ppe", p) is None else v(y, "acc_ocf", p) - v(y, "acc_capex_ppe", p)
+    fcf_all = lambda y, p: None if fcf(y, p) is None else fcf(y, p) - (v(y, "acc_capex_int", p) or 0)   # 무형자산 취득까지(줄이 없으면 0)
     op = lambda y, p: v(y, "acc_op", p)
     out = {"per": per, "label": None}
     if not per:
         return out
     out["label"] = f"{cy} {PER_KO[per]} 누적 + {cy - 1} 연간 − {cy - 1} {PER_KO[per]} 누적"
-    for k, f in (("op", op), ("int", ip), ("da", da), ("fcf", fcf)):
+    for k, f in (("op", op), ("int", ip), ("da", da), ("fcf", fcf), ("fcf_all", fcf_all)):
         a, b, p = f(cy, per), f(cy - 1, "FY"), f(cy - 1, per)
         out[k] = None if None in (a, b, p) else (a + b - p) / 1e8
         out[k + "_parts"] = (_e(a), _e(b), _e(p))
@@ -296,13 +297,17 @@ def leverage_lines(c, t):
     op_y = D.eok(ly, "acc_op") if ly else None
     da_y = standards.da_amount(lambda yy, k: D.v(yy, k), ly, standards.wr_ebitda(c.conn, c.code, ly), D.v(ly, "acc_op"))[0] if ly else None
     eb_y = op_y + da_y / 1e8 if op_y is not None and da_y is not None else None
+    icr_t = icr_t.replace("이자보상배율", "현금이자 보상배율(영업이익 ÷ 현금흐름표 이자 지급액)")
     L.append(f"- 연간({ly}): {icr_t} · 순차입금(C) ÷ EBITDA = "
              + (f"{_n(ndC)} ÷ {_n(eb_y)} = {ndC / eb_y:.1f}배" if ndC is not None and eb_y and eb_y > 0 else MISSING))
     if t.get("label"):
         ti = f"{t['op']:,.0f} ÷ {t['int']:,.0f} = {t['op'] / t['int']:.2f}배" if t.get("op") is not None and t.get("int") else MISSING
         te = f"{_n(ndC)} ÷ {_n(t['ebitda'])} = {ndC / t['ebitda']:.1f}배" if ndC is not None and t.get("ebitda") and t["ebitda"] > 0 else MISSING
         L.append(f"- 최근 12개월({t['label']}): 영업이익 {_n(t['op'])}억 · 이자 지급 {_n(t['int'])}억 · EBITDA {_n(t['ebitda'])}억 · "
-                 f"이자보상배율 {ti} · 순차입금(C) ÷ EBITDA {te}")
+                 f"현금이자 보상배율 {ti} · 순차입금(C) ÷ EBITDA {te}")
+        L.append(f"- 최근 12개월 잉여현금: 설비 기준(영업현금흐름 − 유형자산 취득) {_n(t.get('fcf'))}억 · 전체 투자 반영(− 무형자산 취득까지) "
+                 f"{_n(t.get('fcf_all'))}억" + ("" if c.v(c.cy, "acc_capex_int", t["per"]) is not None else "(무형자산 취득 줄을 못 찾아 0으로 계산)")
+                 + f" · 투자부동산 취득은 {MISSING}")
         if t.get("op") is not None:
             a, b, p = t["op_parts"]
             L.append(f"  - 최근 12개월 영업이익 = {_n(a)} + ({_n(b)} − {_n(p)}) = {_n(t['op'])}억(누적값 기준 · 분기 단독 실적 표는 2단계)")
@@ -362,7 +367,8 @@ def criteria(c, s=None, h=None, t=None):
         need, q_txt = None, MISSING + ("(올해 컨센서스 없음)" if cop is None else "(올해 누적 실적 없음)")
     lab = "4분기" if nq == 1 else (f"남은 {nq}개 분기" if nq else "올해 남은 분기")
     l1 = (f"- {lab} 영업이익: {q_txt} 이상 → 검토 계속 / "
-          f"{MANUAL}억(최저 증권사 추정 — 앱이 증권사별 추정치를 받지 않음) 미만 → 제외 쪽")
+          f"{MANUAL}억(최저 증권사 추정 — 앱이 증권사별 추정치를 받지 않음) 미만 → 제외 쪽 · "
+          "최저 추정을 원문(증권사 보고서)으로 확인하지 못하면 '제외 쪽' 판정은 하지 말고 '보류'로 적을 것")
     # 2) 유동성 비율
     m = maturity(c)
     nd = net_debt(c)
@@ -379,7 +385,9 @@ def criteria(c, s=None, h=None, t=None):
             r, lr = None, f"분모 {cash + fcf:,.0f}억(0 이하)이라 계산 안 함"
     else:
         r, lr = None, MISSING + "(유동 차입금 줄 없음)"
-    l2 = f"- 1년 내 만기 ÷ (현금성 + 단기금융자산 + 최근 12개월 잉여현금): {lr} → 1.0배 이하 통과 / 1.5배 초과 걸림 (상장 금융자산 {MISSING}억은 참고만)"
+    if r is not None and t.get("fcf_all") is not None and t["fcf_all"] != t.get("fcf") and cash + t["fcf_all"] > 0:
+        lr += f" (잉여현금을 무형자산 취득까지 빼서 {t['fcf_all']:,.0f}억으로 보면 {m['cur'] / (cash + t['fcf_all']):.2f}배)"
+    l2 = f"- 1년 내 만기 ÷ (현금성 + 단기금융자산 + 최근 12개월 설비 기준 잉여현금): {lr} → 1.0배 이하 통과 / 1.5배 초과 걸림 (상장 금융자산 {MISSING}억은 참고만)"
     # 3) 조정 적정가
     try:
         F = standards.factors(c.conn, c.code, c.P)
@@ -400,13 +408,17 @@ def criteria(c, s=None, h=None, t=None):
         e10 = eps * 10 * f if eps is not None else None
         p = lambda x: "" if x is None or not px else f"({x / px - 1:+.0%})"
         if adj is not None and px:
-            pct.append(f"{y}E {adj / px - 1:+.0%}")
+            pct.append((y, f"{y}E {adj / px - 1:+.0%}"))
         rows.append({"y": y, "ni": ni, "hyb": hyb, "f": f, "adj": adj, "old": old, "e10": e10, "eps": eps, "roe": roe, "bps": bps,
-                     "txt": f"{y}E 조정 {_n(adj)}원{p(adj)} · 기존 ROE×BPS÷10 {_n(old)}원{p(old)} ≈ EPS×10 {_n(e10)}원{p(e10)} [×{f:.2f}]"})
+                     "txt": f"{y}E 조정 {_n(adj)}원{p(adj)} · 기존 ROE×BPS÷10 {_n(old)}원{p(old)} ≈ EPS×10 {_n(e10)}원{p(e10)} [×{f:.2f}]"
+                            + (f" · 두 방식 차이 {old / e10 - 1:+.1%}(ROE가 평균 자본 기준이고 BPS는 기말 값이라 생김)" if old and e10 else "")})
     if h["has"] and h["annual"] is None:
         l3_val = f"{MISSING}(신종자본증권이 있는데 연 배당을 모름 — {MANUAL}표에 표면금리를 적거나 자본변동표 확인)"
     elif pct:
-        l3_val = ", ".join(pct)
+        main = [t for y, t in pct if y == cy + 1]
+        ref = [t for y, t in pct if y != cy + 1]
+        l3_val = ((f"**{main[0]}**(판정 연도 = 내년 {cy + 1}E로 고정)" if main else f"{MISSING}(내년 {cy + 1}E 값 없음 — 판정 보류)")
+                  + (f" · 참고만: {', '.join(ref)}" if ref else ""))
     else:
         l3_val = MISSING + "(컨센서스 순이익 또는 주식 수 없음)"
     l3 = f"- 조정 적정가(신종자본증권 배당 차감) vs 현재가: {l3_val} → +30% 이상 검토 계속 / +15% 미만 제외 쪽"
