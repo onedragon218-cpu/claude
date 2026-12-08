@@ -98,6 +98,12 @@ CREATE TABLE IF NOT EXISTS hybrid_issues (
   call_basis TEXT, pay_date TEXT, redeems TEXT, purpose TEXT, missing TEXT, parse_ver INTEGER, error TEXT, updated_at TEXT
 );
 CREATE INDEX IF NOT EXISTS ix_hyiss_code ON hybrid_issues(stock_code);
+-- 주식 수를 바꾸는 공시(분할·병합·소각·감자) 원문에서 읽은 값(collectors.dart_shares). 원문은 data/raw/<종목>/shares_<접수번호>.txt.gz
+CREATE TABLE IF NOT EXISTS share_events (
+  rcept_no TEXT PRIMARY KEY, stock_code TEXT NOT NULL, rcept_dt TEXT, title TEXT, kind TEXT,
+  ratio REAL, before REAL, after REAL, qty REAL, eff_date TEXT, missing TEXT, parse_ver INTEGER, error TEXT, updated_at TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_shev_code ON share_events(stock_code);
 """
 
 
@@ -536,6 +542,33 @@ def hyiss_set(conn, rcept_no, parsed, ver, error=None):
     vals = [",".join(parsed.get(k) or []) if k in ("redeems", "missing") else parsed.get(k) for k in HYISS_FIELDS] if parsed else [None] * len(HYISS_FIELDS)
     conn.execute(f"UPDATE hybrid_issues SET {', '.join(k + '=?' for k in HYISS_FIELDS)}, parse_ver=?, error=?, updated_at=? WHERE rcept_no=?",
                  (*vals, ver, error, now(), rcept_no))
+
+
+SHEV_FIELDS = ("ratio", "before", "after", "qty", "eff_date", "missing")
+
+
+def shev_add(conn, code, rcept_no, rcept_dt, title, kind):
+    conn.execute("INSERT OR IGNORE INTO share_events (rcept_no, stock_code, rcept_dt, title, kind, error, updated_at) VALUES (?,?,?,?,?,?,?)",
+                 (rcept_no, code, rcept_dt, title, kind, "원문 아직 안 받음", now()))
+
+
+def shev_set(conn, rcept_no, parsed, ver, error=None):
+    vals = [",".join(parsed.get(k) or []) if k == "missing" else parsed.get(k) for k in SHEV_FIELDS] if parsed else [None] * len(SHEV_FIELDS)
+    conn.execute(f"UPDATE share_events SET {', '.join(k + '=?' for k in SHEV_FIELDS)}, parse_ver=?, error=?, updated_at=? WHERE rcept_no=?",
+                 (*vals, ver, error, now(), rcept_no))
+
+
+def shev_list(conn, code):
+    try:
+        rs = conn.execute("SELECT * FROM share_events WHERE stock_code=? ORDER BY rcept_dt, rcept_no", (code,)).fetchall()
+    except Exception:          # noqa: BLE001 — 예전 DB(표 없음)
+        return []
+    out = []
+    for r in rs:
+        d = dict(r)
+        d["missing"] = [x for x in (d["missing"] or "").split(",") if x]
+        out.append(d)
+    return out
 
 
 def hyiss_list(conn, code):

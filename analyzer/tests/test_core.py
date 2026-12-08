@@ -1108,7 +1108,8 @@ class T(unittest.TestCase):
         self.assertEqual(s["float_all"], 29_946_032 + 2_767_860 - 3_775); self.assertAlmostEqual(h["annual"], 313.5, delta=0.01)
         self.assertIn("2025년 자본변동표", h["annual_src"])
         cr = fs.criteria(c, s, h, t)
-        self.assertIn("4분기 영업이익: 631억(= 2026E 컨센서스 2,600 − 3분기 누적 1,969)", cr["lines"][0]); self.assertIn("[수동 입력]억", cr["lines"][0])
+        self.assertIn("≥ 필요치 631억(= 2026E 컨센서스 2,600 − 3분기 누적 1,969)", cr["lines"][0]); self.assertIn("[수동 입력]", cr["lines"][0])
+        self.assertIn("못 찾으면 → 보류", cr["lines"][0]); self.assertIn("보정계수 근거(앱 계산): 2026E EPS", cr["lines"][4])
         self.assertIn("19,411 ÷ (2,216 + 671 + ", cr["lines"][1])
         f26 = cr["fair"][0]
         self.assertAlmostEqual(f26["adj"], (900 - 313.5) * 1e8 / s["float_all"] * 10 * f26["f"], delta=1)
@@ -1124,6 +1125,70 @@ class T(unittest.TestCase):
             db.hybrid_save(conn, code, {"balance_eok": "1", "rcept_no": "123"})
         rid = db.hybrid_list(conn, code)[1]["id"]
         self.assertEqual(db.hybrid_delete(conn, code, rid), 1); self.assertEqual(len(db.hybrid_list(conn, code)), 1)
+        conn.close()
+
+    def test_share_events_split_cancel(self):
+        """A1·A2·A3·A4·A8·A11(2026-12-08): 분할·소각 공시 원문 읽기 → 기준일 뒤 주식 수 보정(계산값·경고) · EPS 줄 분할 전 표시 ·
+        두 적정가 방식 20% 넘게 다르면 경고 · 장중 값 표시 · 확정 사건 목록"""
+        import shutil, datetime as _d
+        from analyzer import pipeline, factsheet as fs, research
+        from analyzer.collectors import dart_shares as S
+        split = ("<table><tr><td>1. 주식분할 내용</td><td>구분</td><td>분할전</td><td>분할후</td></tr>"
+                 "<tr><td>1주당 가액 (원)</td><td>500</td><td>100</td></tr>"
+                 "<tr><td>발행주식총수</td><td>보통주식(주)</td><td>9,100,000</td><td>45,500,000</td></tr>"
+                 "<tr><td>종류주식(주)</td><td>-</td><td>-</td></tr>"
+                 "<tr><td>2. 주식분할 일정</td><td>주주총회예정일</td><td>2026-07-16</td></tr>"
+                 "<tr><td>신주의 효력발생일</td><td>2026-07-31</td></tr>"
+                 "<tr><td>신주권상장예정일</td><td>2026-08-18</td></tr></table>")
+        p = S.parse("split", split)
+        self.assertEqual((p["ratio"], p["before"], p["after"], p["eff_date"], p["missing"]), (5.0, 9_100_000, 45_500_000, "2026-07-31", []))
+        cancel = ("<table><tr><td>1. 소각할 주식의 종류와 수</td><td>보통주식(주)</td><td>900,000</td></tr>"
+                  "<tr><td>종류주식(주)</td><td>-</td></tr><tr><td>2. 발행주식총수</td><td>보통주식(주)</td><td>10,000,000</td></tr>"
+                  "<tr><td>3. 1주당 가액(원)</td><td>500</td></tr><tr><td>7. 소각 예정일</td><td>2026-06-08</td></tr></table>")
+        p = S.parse("cancel", cancel)
+        self.assertEqual((p["qty"], p["before"], p["after"], p["eff_date"]), (900_000, 10_000_000, 9_100_000, "2026-06-08"))
+        self.assertEqual(S.kind_of("주식분할결정"), "split"); self.assertEqual(S.kind_of("주식소각결정"), "cancel")
+        self.assertIsNone(S.kind_of("[철회]주식분할결정")); self.assertIsNone(S.kind_of("자기주식취득결정"))
+        # 기준일(Q3말 2026-09-30) 뒤 소각 10만 주(10-15) → 1:5 분할(11-02) · 12-20 예정 소각은 반영 안 함
+        tmp = tempfile.mkdtemp(); path = os.path.join(tmp, "k.db"); shutil.copy(os.path.join(config.DATA_DIR, "analyzer.db"), path)
+        conn, code = _make_fakekolon(path)
+        P = config.periods(2026); pipeline.compute(conn, code, P)
+        after = (29_946_032 - 100_000) * 5
+        for rc, dt_, kind, ratio, bef, aft, qty, eff in (("R1", "20261001", "cancel", None, 29_946_032, 29_846_032, 100_000, "2026-10-15"),
+                                                        ("R2", "20261005", "split", 5.0, 29_846_032, after, None, "2026-11-02"),
+                                                        ("R3", "20261201", "cancel", None, None, None, 50_000, "2026-12-20")):
+            db.shev_add(conn, code, rc, dt_, {"split": "주식분할결정"}.get(kind, "주식소각결정"), kind)
+            db.shev_set(conn, rc, {"ratio": ratio, "before": bef, "after": aft, "qty": qty, "eff_date": eff, "missing": []}, S.VERSION)
+        db.add_events(conn, code, [{"rcept_no": "R9", "rcept_dt": "20261102", "title": "타법인주식및출자증권취득결정", "link": ""}], "거래소공시")
+        conn.execute("UPDATE facts SET created_at='2026-12-07 10:15:00' WHERE stock_code=? AND metric='price_close' AND period='ASOF' AND is_current=1", (code,))
+        conn.commit()
+        c = fs.Ctx(conn, code, P, _d.date(2026, 12, 7))
+        s = fs.shares(c)
+        self.assertEqual(s["adj"]["common"], after); self.assertEqual(s["adj"]["treasury_common"], 0)
+        self.assertIn("지금 자사주 수는 원문 확인", s["adj"]["steps"][0])
+        self.assertEqual(s["float_all_fix"], after + 2_767_860)
+        self.assertEqual(s["float_all"], 29_946_032 + 2_767_860 - 3_775)          # 앱 표 값은 그대로(계산값은 따로)
+        self.assertTrue(any("12-20" in x and "아직 반영 안 함" in x for x in s["adj"]["pending"]))
+        self.assertIn("장중 값(10:15에 받음", s["price_kind"]); self.assertIsNone(s["price_warn"])
+        L = "\n".join(fs.shares_lines(s))
+        self.assertIn("[경고] 주식 수 기준일", L); self.assertIn("1:5", L)
+        h, t = fs.hybrid(c), fs.ttm(c)
+        cr = fs.criteria(c, s, h, t)
+        f27 = next(r for r in cr["fair"] if r["y"] == 2027)
+        self.assertAlmostEqual(f27["adj"], (1400 - 313.5) * 1e8 / s["float_all_fix"] * 10 * f27["f"], delta=1)
+        self.assertIsNotNone(f27["adj0"]); self.assertIn("앱 주식 수", f27["txt"])
+        self.assertIn("[경고] 순이익÷주식 수 방식과 EPS×10 방식", f27["txt"])          # 컨센서스 EPS는 분할 전 값 → 크게 다름
+        self.assertIn("분할·소각을 반영한", cr["lines"][2])
+        eps = fs.eps_check_lines(c, h)[0]
+        self.assertIn("(2025 사업보고서 기준 — 분할 전 주당 단위)", eps); self.assertIn("×5", eps)
+        ev = fs.confirmed_events(conn, code, _d.date(2026, 12, 7))
+        self.assertEqual(len(ev), 4); self.assertIn("자사주 보통주 100,000주 소각", ev[0]); self.assertIn("[예정]", ev[-1])
+        self.assertTrue(any("타법인주식및출자증권취득결정" in x and "제목만" in x for x in ev))
+        nd = "\n".join(fs.nd_lines(c)); self.assertIn("C의 현금", nd)
+        r = research.build_v42(conn, code, P, "P", "현재가 7,500원 +81%", today=_d.date(2026, 12, 7))
+        t0 = r["parts"][0]["text"]
+        self.assertIn("2026-12-07 장중 값(10:15에 받음", t0); self.assertIn("[경고] 기준일 뒤 주식 수가 바뀜", t0)
+        self.assertIn("### 확정 사건", t0); self.assertIn("계산은 머리말 1절 주가", t0)
         conn.close()
 
     def test_news_google_429_is_throttle_not_breakage(self):
@@ -1293,7 +1358,7 @@ class T(unittest.TestCase):
             self.assertIn("- 주가: 2026-12-07 종가 35,200원", t)
             self.assertIn("- 주식 수: 보통주 29,946,032주 · 우선주 2,767,860주 · 자사주 3,775(보통 3,775 · 우선 0)주 (2026 Q3말(2026-09-30) · DART 주식의 총수 현황)", t)
             self.assertIn("- 순차입금: A(현금성자산 차감) 23,148억 / B(단기금융자산까지 차감) 22,477억", t)
-            self.assertIn("- 신종자본증권: 잔액 4,472억 · 연 배당 313.5억 → 부채로 볼 때와", t)
+            self.assertIn("- 신종자본증권: 잔액 4,472억 · 연 배당 313.5억 → 잔액이 0이 아니거나", t)
             self.assertIn("## 판정 기준 (앱 제공 · 바꾸지 말 것)", t); self.assertIn("- 후속 프롬프트는 쓰지 말 것(대조 단계에서 만든다).", t)
             self.assertIn("## 자료 1. 앱이 이미 아는 사실", t); self.assertIn("## 자료 2. 이 회사가 뽑힌 이유", t); self.assertIn("이유 한 줄", t)
             self.assertIn("재분류 가능성 — 원문 확인 필요", t); self.assertIn("1년 내 만기 비중 = 유동 차입금·사채 19,411 ÷ 차입금·사채(리스 제외) 25,364 = **76.5%**", t)
@@ -1301,7 +1366,7 @@ class T(unittest.TestCase):
         self.assertIn("(공시 업종코드 ", r["parts"][1]["text"])
         cmp_t = r["parts"][3]["text"]
         self.assertIn(f"# 조사 결과 대조 — 가상인더({code}) · 기준일 2026-12-07", cmp_t); self.assertIn("[답변 3]", cmp_t)
-        self.assertIn("4분기 영업이익: 631억", cmp_t); self.assertIn("───── 후속 템플릿 시작 ─────", cmp_t)
+        self.assertIn("필요치 631억", cmp_t); self.assertIn("───── 후속 템플릿 시작 ─────", cmp_t)
         self.assertIn(f"요청 번호: P-{code}-2026-12-07-[차수]", r["parts"][4]["text"])
         old = research.build(conn, code, P, "P", "이유 한 줄")
         self.assertIn("## 10. 이어서 조사할 질문", old); self.assertNotIn("기준 자료", old); self.assertNotIn("조사양식 v4.2", old)

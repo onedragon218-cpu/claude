@@ -606,6 +606,10 @@ def collect_business(conn, code, stats, has_key=False, corp_fn=None):
             db.log_fetch(conn, "dart_events", code, code, True, got)
         except Exception as e:      # 공시 제목은 보조 자료라 실패해도 분석을 멈추지 않는다
             db.log_fetch(conn, "dart_events", code, code, False, 0, str(e)[:200])
+    try:                                   # 주식분할·소각 공시 원문(주식 수 보정 · 2026-12-08 A1)
+        ensure_share_events(conn, code, stats, allow_fetch=True)
+    except Exception as e:                 # noqa: BLE001
+        stats.notes.append(f"주식분할·소각 공시 읽기 실패: {type(e).__name__}: {e}")
     if not db.fetched_recently(conn, "news", code, config.TTL_DAYS["news"], ok_only=True):
         row = conn.execute("SELECT name FROM companies WHERE stock_code=?", (code,)).fetchone()
         name = row["name"] if row else code
@@ -950,6 +954,31 @@ def ensure_hybrid(conn, code, stats=None, corp_fn=None, allow_fetch=True):
     conn.commit()
 
 
+def ensure_share_events(conn, code, stats=None, allow_fetch=True):
+    """주식 수를 바꾸는 공시(분할·병합·소각·감자): 앱이 받은 공시 제목에서 골라 원문 표를 읽음(2026-12-08 A1)"""
+    from .collectors import dart_shares as S
+    for r in conn.execute("SELECT rcept_no, rcept_dt, title FROM events WHERE stock_code=? "
+                          "UNION SELECT rcept_no, rcept_dt, report_nm FROM disclosures WHERE stock_code=?", (code, code)).fetchall():
+        k = S.kind_of(r[2])
+        if k:
+            db.shev_add(conn, code, r[0], r[1], (r[2] or "").strip(), k)
+    for d in db.shev_list(conn, code):
+        if d["parse_ver"] == S.VERSION and not (d["error"] or "").startswith("원문"):
+            continue
+        try:
+            body = S.load(code, d["rcept_no"], allow_fetch)
+            if stats and allow_fetch:
+                stats.req("OpenDART")
+            db.shev_set(conn, d["rcept_no"], S.parse(d["kind"], body), S.VERSION)
+        except S.H.NotStored:
+            continue
+        except dart.DartUnavailable as e:
+            db.shev_set(conn, d["rcept_no"], None, None, f"원문 받기 실패: {e}"[:200])
+        except Exception as e:        # noqa: BLE001 — 한 건이 안 읽혀도 나머지는 계속
+            db.shev_set(conn, d["rcept_no"], None, S.VERSION, f"읽기 실패: {type(e).__name__}: {e}"[:200])
+    conn.commit()
+
+
 def check_disclosures(conn, code, lst):
     """공시 목록을 저장하고, 이미 쓰고 있는 보고서에 대해 새 정정 공시가 있으면 그 연도를 돌려준다."""
     stale = set()
@@ -1265,6 +1294,10 @@ def recalc_one(conn, code, P, has_key=None):
             pass
     try:                              # 신종자본증권 공시: 보관 원문만 새 규칙으로 다시 읽음(인터넷 없음)
         ensure_hybrid(conn, code, None, allow_fetch=False)
+    except Exception:                 # noqa: BLE001
+        pass
+    try:                              # 주식분할·소각 공시: 보관 원문만 다시 읽음
+        ensure_share_events(conn, code, None, allow_fetch=False)
     except Exception:                 # noqa: BLE001
         pass
     if price_history_due(conn, code, P):

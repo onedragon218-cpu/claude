@@ -28,9 +28,11 @@ def _e(v):
 class Ctx:
     """한 회사의 기준 자료. goodco.Data를 그대로 씀(같은 값·같은 식)"""
 
-    def __init__(self, conn, code, P):
+    def __init__(self, conn, code, P, today=None):
         from . import goodco
+        import datetime as _d
         self.conn, self.code, self.P, self.cy = conn, code, P, P["current"]
+        self.today = today or _d.date.today()
         self.D = goodco.Data(conn, code, P)
         try:
             from .value5 import notes_by_year
@@ -82,6 +84,30 @@ def shares(c):
         except Exception:      # noqa: BLE001
             ev = []
     out["events_since_fy"] = ev
+    # A4: 주가가 장중 값인지(받은 시각이 그날 15:40 전) · 오늘과 날짜가 다른지
+    today = c.today.isoformat()
+    out["price_kind"], out["price_warn"] = "종가", None
+    if pr and out["price_asof"]:
+        got = str(pr["created_at"] or "")
+        if got[:10] == out["price_asof"] and len(got) >= 16 and "09:00" <= got[11:16] < "15:40":     # 장 중(PC 시각 기준)에 받은 값
+            out["price_kind"] = f"장중 값({got[11:16]}에 받음 — 종가 아님)"
+        if out["price_asof"] != today:
+            out["price_warn"] = (f"[경고] 주가 기준일 {out['price_asof']} — 오늘({today})과 다름"
+                                 "(휴장일이 아니면 [갱신]으로 다시 받을 것 · 계산은 이 값으로 통일)")
+    # A1: 주식 수 기준일 뒤 주식분할·병합·소각 공시(원문에서 읽은 비율·수량)를 반영한 값 — 계산값
+    out["adj"], out["float_all_fix"] = None, None
+    try:
+        from .collectors import dart_shares
+        evs = db.shev_list(c.conn, c.code)
+        out["share_events"] = evs
+        a = dart_shares.adjust({"common": cm, "treasury_common": tc}, evs, q["as_of"] or (f"{q['year']}-12-31" if q["year"] else ""), today) \
+            if cm else None
+    except Exception:          # noqa: BLE001
+        out["share_events"], a = [], None
+    if a:
+        out["adj"] = a
+        if a["steps"]:
+            out["float_all_fix"] = a["common"] + pf - a["treasury_common"] - tp
     return out
 
 
@@ -99,6 +125,14 @@ def shares_lines(s):
         L.append(f"- 우선주 시가총액: {MISSING}(앱이 우선주 주가를 받지 않음) — 우선주 {_n(s['pref'])}주")
     L.append(f"- EPS·BPS·적정가에 쓰는 주식 수: 유통 보통주 + 유통 우선주 = **{_n(s['float_all'])}주**(앱 BPS와 같은 정의). "
              "회사 공시 EPS는 가중평균 보통주 기준이라 기간 중 주식 수가 바뀐 해는 다를 수 있음")
+    a = s.get("adj")
+    if a:
+        if a["steps"]:
+            L.append(f"- **[경고] 주식 수 기준일({s['label']}) 뒤 주식 수가 바뀜** — 공시 원문으로 다시 계산(계산값): "
+                     + " → ".join(a["steps"])
+                     + f" → **유통 {_n(s['float_all_fix'])}주**(위 표 {_n(s['float_all'])}주는 바뀌기 전 값). 주가는 바뀐 뒤 기준이라 계산은 바뀐 뒤 값으로 할 것")
+        for x in a["pending"] + a["unknown"]:
+            L.append(f"- [경고] {x}")
     if s["period"] == "FY":
         L.append(f"- 주의: 올해 분기말 주식 수를 아직 못 받아 {s['label']} 주식 수를 씀 — 그 뒤 합병·증자·소각이 있었으면 어긋남")
     elif s["fy_common"] and abs(s["common"] - s["fy_common"]) >= 1:
@@ -213,7 +247,8 @@ def net_debt(c, pt=None):
     C = app["nd"]
     return {"when": c.pt_label((y, per)), "y": y, "per": per, "debt_ex_lease": _e(dx), "lease": _e(lease), "lease_face": _e(lease_face),
             "cash_only": _e(cash_only), "stfin": _e(stfin), "A": _e(A), "B": _e(B), "C": _e(C), "app_cash": _e(app["cash"]),
-            "app_debt": _e(app["debt"]), "debt_cur": _e(g("acc_debt_cur")), "lease_found": lease_found}
+            "app_debt": _e(app["debt"]), "debt_cur": _e(g("acc_debt_cur")), "lease_found": lease_found,
+            "acc_cash": _e(g("acc_cash")), "stfin_added": _e(app.get("stfin_added") or 0)}
 
 
 def nd_lines(c):
@@ -234,6 +269,18 @@ def nd_lines(c):
         cash_gap = (nd["cash_only"] or 0) + (nd["stfin"] or 0) - (nd["app_cash"] or 0)
         L.append(f"  - C − B = {gap:+,.0f}억 = 리스부채 {_n(nd['lease']) if nd['lease_found'] else MISSING}억 + 현금 차감 차이 {cash_gap:+,.0f}억"
                  f"(B는 현금성+단기금융 {_n((nd['cash_only'] or 0) + (nd['stfin'] or 0))}억을 빼고, C는 {_n(nd['app_cash'])}억을 뺌)")
+    if nd["C"] is not None and nd["app_cash"] is not None:     # A8: C에서 뺀 현금이 무엇을 더한 값인지
+        ac, co = nd["acc_cash"], nd["cash_only"]
+        parts = [f"현금및현금성자산 {_n(co, 1)}억"]
+        if ac is not None and co is not None and abs(ac - co) >= 0.05:
+            parts.append(f"재무상태표 '단기금융상품' 줄 {_n(ac - co, 1)}억")
+        if nd["stfin_added"]:
+            parts.append(f"XBRL 주석 단기금융자산 {_n(nd['stfin_added'], 1)}억(본문에 단기금융상품 줄이 없어 더함)")
+        t = f"  - C의 현금 {_n(nd['app_cash'], 1)}억 = " + " + ".join(parts)
+        if ac is not None and co is not None and nd["stfin"] is not None and abs((ac - co) - nd["stfin"]) >= 1 and not nd["stfin_added"]:
+            t += (f" · C는 '단기금융상품' 이름의 줄만 더하고({_n(ac - co, 1)}억), B는 단기금융상품·단기금융자산·단기투자자산·단기예금 줄을 모두 뺌"
+                  f"({_n(nd['stfin'], 1)}억) → 차이 {nd['stfin'] - (ac - co):+,.1f}억은 이름이 다른 줄 때문 — 원문 재무상태표 줄 확인")
+        L.append(t)
     return L
 
 
@@ -366,9 +413,9 @@ def criteria(c, s=None, h=None, t=None):
     else:
         need, q_txt = None, MISSING + ("(올해 컨센서스 없음)" if cop is None else "(올해 누적 실적 없음)")
     lab = "4분기" if nq == 1 else (f"남은 {nq}개 분기" if nq else "올해 남은 분기")
-    l1 = (f"- {lab} 영업이익: {q_txt} 이상 → 검토 계속 / "
-          f"{MANUAL}억(최저 증권사 추정 — 앱이 증권사별 추정치를 받지 않음) 미만 → 제외 쪽 · "
-          "최저 추정을 원문(증권사 보고서)으로 확인하지 못하면 '제외 쪽' 판정은 하지 말고 '보류'로 적을 것")
+    l1 = (f"- {lab} 영업이익: 최저 증권사 {lab} 추정({MANUAL} — 앱이 증권사별 추정치를 받지 않음) ≥ 필요치 {q_txt} → 검토 계속 / "
+          "미만 → 제외 쪽 / 최저 추정을 증권사 원문으로 못 찾으면 → 보류"
+          + (" (3분기 단독 실적과의 비교는 참고로만 적는다)" if nq == 1 else ""))
     # 2) 유동성 비율
     m = maturity(c)
     nd = net_debt(c)
@@ -377,23 +424,26 @@ def criteria(c, s=None, h=None, t=None):
         fcf = t.get("fcf")
         if fcf is not None and cash + fcf > 0:
             r = m["cur"] / (cash + fcf)
-            lr = f"{m['cur']:,.0f} ÷ ({_n(nd['cash_only'])} + {_n(nd['stfin'])} + {fcf:,.0f}) = {r:.2f}배"
+            lr = f"{m['cur']:,.0f} ÷ ({_n(nd['cash_only'])} + {_n(nd['stfin'])} + {'(' + format(fcf, ',.0f') + ')' if fcf < 0 else format(fcf, ',.0f')}) = {r:.2f}배"
         elif fcf is None:
             r = None
             lr = f"{MISSING}(최근 12개월 잉여현금 없음 — 참고: 잉여현금 빼고 {m['cur']:,.0f} ÷ {cash:,.0f} = {m['cur'] / cash:.2f}배)" if cash > 0 else MISSING
         else:
-            r, lr = None, f"분모 {cash + fcf:,.0f}억(0 이하)이라 계산 안 함"
+            r, lr = None, (f"분모 {_n(nd['cash_only'])} + {_n(nd['stfin'])} + ({fcf:,.0f}) = {cash + fcf:,.0f}억(0 이하) → **걸림**"
+                           "(갚을 돈이 없다는 뜻 — 배율은 계산 안 함)")
     else:
         r, lr = None, MISSING + "(유동 차입금 줄 없음)"
     if r is not None and t.get("fcf_all") is not None and t["fcf_all"] != t.get("fcf") and cash + t["fcf_all"] > 0:
         lr += f" (잉여현금을 무형자산 취득까지 빼서 {t['fcf_all']:,.0f}억으로 보면 {m['cur'] / (cash + t['fcf_all']):.2f}배)"
-    l2 = f"- 1년 내 만기 ÷ (현금성 + 단기금융자산 + 최근 12개월 설비 기준 잉여현금): {lr} → 1.0배 이하 통과 / 1.5배 초과 걸림 (상장 금융자산 {MISSING}억은 참고만)"
+    l2 = (f"- 1년 내 만기 ÷ (현금성 + 단기금융자산 + 최근 12개월 설비 기준 잉여현금): {lr} → 1.0배 이하 통과 / 1.5배 초과 걸림 "
+          f"(잉여현금이 음수면 그 음수를 그대로 분모에 넣음 · 상장 금융자산 {MISSING}억은 참고만)")
     # 3) 조정 적정가
     try:
         F = standards.factors(c.conn, c.code, c.P)
     except Exception:          # noqa: BLE001
         F = {}
-    sh, px = s.get("float_all"), s.get("price")
+    sh0, px = s.get("float_all"), s.get("price")
+    sh = s.get("float_all_fix") or sh0          # 머리말 1절 주식 수 점검(분할·소각 반영)을 반영한 값으로 판정
     rows, pct = [], []
     for y in (cy, cy + 1, cy + 2):
         ni, eps, roe, bps = D.c(y, "net_income"), D.c(y, "eps"), D.c(y, "roe"), D.c(y, "bps")
@@ -402,16 +452,25 @@ def criteria(c, s=None, h=None, t=None):
         f = (F.get((y, "net_income")) or (1.0, None))[0] or 1.0
         hyb = h["annual"] if h["has"] else 0.0
         adj = None
+        adj0 = None
         if ni is not None and sh and (hyb is not None):
             adj = (ni - hyb) * 1e8 / sh * 10 * f
+            if sh0 and sh0 != sh:
+                adj0 = (ni - hyb) * 1e8 / sh0 * 10 * f
         old = roe * bps / 10 * f if roe is not None and bps is not None else None     # ROE(%) × BPS ÷ 10 × 보정 (upvalue와 같은 식)
         e10 = eps * 10 * f if eps is not None else None
         p = lambda x: "" if x is None or not px else f"({x / px - 1:+.0%})"
         if adj is not None and px:
             pct.append((y, f"{y}E {adj / px - 1:+.0%}"))
-        rows.append({"y": y, "ni": ni, "hyb": hyb, "f": f, "adj": adj, "old": old, "e10": e10, "eps": eps, "roe": roe, "bps": bps,
-                     "txt": f"{y}E 조정 {_n(adj)}원{p(adj)} · 기존 ROE×BPS÷10 {_n(old)}원{p(old)} ≈ EPS×10 {_n(e10)}원{p(e10)} [×{f:.2f}]"
-                            + (f" · 두 방식 차이 {old / e10 - 1:+.1%}(ROE가 평균 자본 기준이고 BPS는 기말 값이라 생김)" if old and e10 else "")})
+        gap = adj / e10 - 1 if adj and e10 else None
+        rows.append({"y": y, "ni": ni, "hyb": hyb, "f": f, "adj": adj, "adj0": adj0, "old": old, "e10": e10, "eps": eps, "roe": roe, "bps": bps,
+                     "gap": gap,
+                     "txt": f"{y}E 조정 {_n(adj)}원{p(adj)}"
+                            + (f"(주식 수 고친 값 · 앱 주식 수 {_n(sh0)}주로는 {_n(adj0)}원{p(adj0)})" if adj0 is not None else "")
+                            + f" · 기존 ROE×BPS÷10 {_n(old)}원{p(old)} ≈ EPS×10 {_n(e10)}원{p(e10)} [×{f:.2f}]"
+                            + (f" · 두 방식 차이 {old / e10 - 1:+.1%}(ROE가 평균 자본 기준이고 BPS는 기말 값이라 생김)" if old and e10 else "")
+                            + (f" · **[경고] 순이익÷주식 수 방식과 EPS×10 방식이 {gap:+.0%} 다름(20% 초과) — 주식 수 기준(분할 전/후)·"
+                               "지배/전체 순이익·신종자본증권 차감을 먼저 확인할 것**" if gap is not None and abs(gap) > 0.2 else "")})
     if h["has"] and h["annual"] is None:
         l3_val = f"{MISSING}(신종자본증권이 있는데 연 배당을 모름 — {MANUAL}표에 표면금리를 적거나 자본변동표 확인)"
     elif pct:
@@ -421,7 +480,9 @@ def criteria(c, s=None, h=None, t=None):
                   + (f" · 참고만: {', '.join(ref)}" if ref else ""))
     else:
         l3_val = MISSING + "(컨센서스 순이익 또는 주식 수 없음)"
-    l3 = f"- 조정 적정가(신종자본증권 배당 차감) vs 현재가: {l3_val} → +30% 이상 검토 계속 / +15% 미만 제외 쪽"
+    fix_note = (f" · 주식 수는 기준일 뒤 분할·소각을 반영한 {_n(sh)}주(앱 표 값 {_n(sh0)}주 — 둘 다 아래 '조정 적정가'에 적힘)"
+                if sh != sh0 else " · 머리말 1절의 주식 수 점검에서 값이 바뀌면 앱 값과 고친 값을 둘 다 적고 고친 값으로 판정")
+    l3 = f"- 조정 적정가(신종자본증권 배당 차감) vs 현재가({cy + 1}E): {l3_val} → +30% 이상 검토 계속 / +15% 미만 제외 쪽{fix_note}"
     # 4) 컨센서스 3개월 변화
     try:
         from .report import consensus_trend
@@ -434,16 +495,35 @@ def criteria(c, s=None, h=None, t=None):
         if not it or it["ch"].get(3) is None:
             return MISSING
         return f"{it['ch'][3]:+.1f}%" + (f"({it['tag'][3]})" if it["tag"].get(3) else "")
+    def chv(y, m):
+        it = tr.get((y, m))
+        return it["ch"].get(3) if it else None
+    split = [f"{y}E" for y in (cy, cy + 1) if (chv(y, "op_income") or 0) >= 0 and chv(y, "op_income") is not None
+             and chv(y, "eps") is not None and chv(y, "eps") < 0]
     l4 = (f"- 컨센서스 3개월 변화: 영업이익 {cy}E {ch(cy, 'op_income')}·{cy + 1}E {ch(cy + 1, 'op_income')} · "
-          f"EPS {cy}E {ch(cy, 'eps')}·{cy + 1}E {ch(cy + 1, 'eps')} → 유지·상향 통과 / −10% 이상 하향 걸림")
-    return {"lines": [l1, l2, l3, l4], "fair": rows, "need_q": need, "liq": r}
+          f"EPS {cy}E {ch(cy, 'eps')}·{cy + 1}E {ch(cy + 1, 'eps')} → 4개 중 하나라도 −10% 이하면 걸림 / 아니면 통과"
+          + (f" · {', '.join(split)}은 영업이익은 그대로·올랐는데 EPS만 내림 → 원인 후보(영업외손익, 주식 수 정의, 증권사 수 변화)를 함께 적을 것"
+             if split else " · 영업이익은 오르고 EPS만 내렸으면 원인 후보(영업외손익, 주식 수 정의, 증권사 수 변화)를 함께 적을 것"))
+    # 보정계수 근거(해마다): standards.cons_factor와 같은 규칙
+    fb = []
+    for y in (cy, cy + 1, cy + 2):
+        f, _why = F.get((y, "eps")) or (standards.CUT_NORMAL, "")
+        v, it = chv(y, "eps"), tr.get((y, "eps"))
+        tag = (it or {}).get("tag", {}).get(3) if it else None
+        fb.append(f"{y}E EPS " + (f"{v:+.1f}%" if v is not None else "자료 없음") + (f"({tag})" if tag else "") + f" → {f:.2f}")
+    l5 = ("- 보정계수 근거(앱 계산): " + " / ".join(fb)
+          + f" (규칙: EPS 컨센서스 3개월 변화가 {standards.DEEP_DROP:+.0f}%보다 나쁘거나 적자전환·적자확대면 {standards.CUT_DEEP}, 아니면 {standards.CUT_NORMAL})")
+    return {"lines": [l1, l2, l3, l4, l5], "fair": rows, "need_q": need, "liq": r}
 
 
 def fair_lines(cr, s, h):
     if not cr["fair"]:
         return []
-    L = [f"- 조정 적정가 = (컨센서스 순이익 − 신종자본증권 연 배당 {_n(h['annual'], 1) if h['has'] else '0'}억) ÷ 주식 수 {_n(s['float_all'])}주 × 10 × 앱 보정계수"
-         f" · 현재가 {_n(s['price'])}원({s['price_asof'] or '–'})"]
+    shf = s.get("float_all_fix")
+    L = [f"- 조정 적정가 = (컨센서스 순이익 − 신종자본증권 연 배당 {_n(h['annual'], 1) if h['has'] else '0'}억) ÷ 주식 수 "
+         + (f"{_n(shf)}주(기준일 뒤 분할·소각 반영 — 계산값 · 앱 표 값 {_n(s['float_all'])}주)" if shf else f"{_n(s['float_all'])}주")
+         + " × 10 × 앱 보정계수"
+         f" · 현재가 {_n(s['price'])}원({s['price_asof'] or '–'} {s.get('price_kind') or '종가'})"]
     L += [f"  - {r['txt']}" for r in cr["fair"]]
     L.append("  - 참고: ROE(%) × BPS ÷ 10은 ROE가 기말 자본 기준일 때만 EPS × 10과 같음(앱 ROE는 평균 자본 기준이라 '≈'). "
              "컨센서스 순이익은 WiseReport 값(지배주주 기준으로 보임 — 다르면 알려 줄 것)")
@@ -464,4 +544,55 @@ def eps_check_lines(c, h):
     t += f"{imp:,.0f}주 vs {ly}년말 유통주식 " + (f"{sh:,.0f}주({imp / sh - 1:+.1%})" if sh else f"{MISSING}(주식 수 자료 없음)")
     if hy is None and h["has"]:
         t += f" · 주의: 신종자본증권이 있는데 {ly}년 이익분배금을 못 읽어 빼지 못함"
+    # A2: 그 뒤 분할·병합이 있으면 이 줄은 바뀌기 전 주당 단위 — 표시하고 바뀐 뒤 값을 함께(비율은 공시 원문)
+    r = 1.0
+    for e in db.shev_list(c.conn, c.code):
+        if e["kind"] in ("split", "merge") and e["ratio"] and (e["eff_date"] or "") > f"{ly}-12-31":
+            r *= e["ratio"]
+    if r != 1.0:
+        t += (f" · ({ly} 사업보고서 기준 — 분할 전 주당 단위) 그 뒤 분할·병합 비율 ×{r:g}(공시 원문)로 바꾸면 "
+              f"EPS {eps / r:,.0f}원 · 유통주식 {sh * r:,.0f}주(계산값) — 지금 주가와 비교할 때는 이 값을 쓸 것")
     return [t]
+
+
+# ---------------------------------------------------------------- A11 확정 사건(공시)
+EVENT_TITLE = None
+
+
+def confirmed_events(conn, code, today, days=365):
+    """주식 수·회사 범위를 바꾸는 공시를 날짜순으로(분할·소각은 원문에서 읽은 비율·수량, 나머지는 제목만). 반환: [줄]"""
+    import datetime as _d
+    import re as _re
+    from .collectors import dart_shares
+    global EVENT_TITLE
+    if EVENT_TITLE is None:
+        EVENT_TITLE = _re.compile(r"주식분할|액면분할|주식병합|주식소각|감자|합병|회사분할|분할결정|타법인주식및출자증권(취득|양수)|영업양수|자산양수|"
+                                  r"자기주식(취득|처분)|신탁계약|변경상장|매매거래정지해제")
+    t0 = (today - _d.timedelta(days=days)).strftime("%Y%m%d")
+    tiso = today.isoformat()
+    out, seen = [], set()
+    for e in db.shev_list(conn, code):
+        if (e["rcept_dt"] or "") < t0:
+            continue
+        seen.add(e["rcept_no"])
+        when = e["eff_date"]
+        st = ("끝남(날짜 지남)" if when <= tiso else "예정") if when else "날짜 못 읽음"
+        if e["kind"] in ("split", "merge") and e["ratio"]:
+            what = (f"{dart_shares.KO[e['kind']]} 1주당 가액 {e['ratio']:g}:1 → 주식 수 ×{e['ratio']:g}"
+                    + (f"(발행주식 {e['before']:,.0f} → {e['after']:,.0f}주)" if e["before"] and e["after"] else "") + " · 신주 효력발생일")
+        elif e["kind"] == "cancel" and e["qty"]:
+            what = f"자사주 보통주 {e['qty']:,.0f}주 소각" + (f"(소각 전 발행 {e['before']:,.0f}주)" if e["before"] else "") + " · 소각 예정일"
+        else:
+            what = f"{e['title']} — 비율·수량 못 읽음({e['error'] or ', '.join(e['missing']) or '원문 확인'})"
+        d = when or f"{(e['rcept_dt'] or '')[:4]}-{(e['rcept_dt'] or '')[4:6]}-{(e['rcept_dt'] or '')[6:8]}"
+        out.append((d, f"- {d} {what} [{st}] (공시 원문 · 접수번호 {e['rcept_no']})"))
+    for r in conn.execute("SELECT rcept_no, rcept_dt, title FROM events WHERE stock_code=? AND rcept_dt>=? "
+                          "UNION SELECT rcept_no, rcept_dt, report_nm FROM disclosures WHERE stock_code=? AND rcept_dt>=?",
+                          (code, t0, code, t0)).fetchall():
+        if r[0] in seen or not EVENT_TITLE.search(_re.sub(r"\s", "", r[2] or "")):
+            continue
+        dd = str(r[1] or "")
+        d = f"{dd[:4]}-{dd[4:6]}-{dd[6:8]}" if len(dd) == 8 else dd
+        out.append((d, f"- {d} 공시: {(r[2] or '').strip()} (접수번호 {r[0]}) — 제목만(앱이 본문을 읽지 않음 · 금액·완료 여부는 원문 확인)"))
+    return [t for _, t in sorted(out)]
+

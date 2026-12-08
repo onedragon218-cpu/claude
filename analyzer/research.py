@@ -515,6 +515,8 @@ def _known(conn, code, P, today, x=None):
         L += ["", "### 기준 자료 — 순차입금 세 가지와 만기"] + x["nd"] + [x["maturity"]]
         L += ["", "### 기준 자료 — 수익성·빚 지표(연간과 최근 12개월)"] + x["lev"]
         L += ["", "### 기준 자료 — 신종자본증권"] + x["hybrid"] + x["eps"]
+        if x.get("events"):
+            L += ["", "### 확정 사건 — 주식 수·회사 범위를 바꾸는 공시(최근 1년, 날짜순 · 분할·소각은 원문 표에서 읽은 값)"] + x["events"]
     L += ["", f"- 업종: {ind_label} (업종코드 {ind or '–'})", seg]
     if x and x["seg_jumps"]:
         L += [f"  - ⚠ {m}" for m in x["seg_jumps"]]
@@ -642,15 +644,26 @@ ROLES = (("num", "숫자검증", "숫자 검증"), ("biz", "사업산업", "사�
 
 COMMON_HEAD = """───── 공통 머리말 시작 ─────
 ## 0. 답 첫 줄에 적을 것
-- 도구 상태: 웹 검색 [가능/불가], DART 원문 열람 [가능/불가]
-- 하나라도 불가하면: 아래 데이터를 다시 정리하지 말고, '확인 못함' 목록과 확인할 문서만 적고 끝낼 것.
+- 도구 상태: 웹 검색 [가능/불가] · DART 원문 [가능/부분/불가]
+  - '가능' = 아래 접수번호 보고서의 재무제표·주석 표를 직접 읽었음.
+    목차만 열린 경우, 요약 기사나 집계 사이트만 본 경우는 '불가'.
+  - OpenDART API, KIND 외부 열람, 접수번호가 그대로 붙은 DART 미러는 원문으로 인정하되
+    출처 칸에 경로를 적을 것. 숫자를 다시 가공한 집계 사이트는 '커뮤니티'.
+  - '부분'이면 모든 숫자에 [원문 확인]/[원문 미확인]을 붙이고,
+    미확인 항목은 앱 값을 맞다고도 틀리다고도 적지 말 것(판정 보류).
+  - '불가'면: 1·5·6절은 생략하고, 2절(웹으로 확인한 새 사실, 출처 종류 표시)과 7절만 적을 것.
 
-## 1. 기준 고정 (모든 계산에 사용 · 다르게 쓰면 이유를 적을 것)
-- 주가: {price}원
-- 주식 수: 보통주 {common}주 · 우선주 {pref}주 · 자사주 {treasury}주 ({shares_asof})
+## 1. 기준값 (계산을 일관되게 하려는 값이지, 맞다고 확인된 값이 아님)
+- 주가: {price}원. 답 전체에서 이 값 하나만 쓸 것.
+  거래소 종가와 다르면 검증표에 적되, 계산은 기준값으로 할 것.
+- 주식 수: 보통주 {common}주 · 우선주 {pref}주 · 자사주 {treasury}주 ({shares_asof}){shares_warn}
+  먼저 기준일 이후 주식분할·병합·소각·자사주 취득을 확인하고,
+  달라졌으면 최신 값으로 다시 계산해 검증표 첫 줄에 적을 것.
+  (분기보고서에는 '주식의 총수' 항목이 없을 수 있음 → 'VII. 주주' 각주의 발행주식총수와 주당순이익 주석을 볼 것)
+- 주가·EPS·BPS·주식 수가 같은 시점(분할 전/후) 기준인지 확인하고, 섞여 있으면 1순위 오류로 적을 것.
 - 분기 실적: 중단사업 재분류 후 기준. 분기 합이 누적값과 맞는지 검산할 것.
 - 순차입금: A(현금성자산 차감) {nd_a}억 / B(단기금융자산까지 차감) {nd_b}억
-- 신종자본증권: 잔액 {hy_bal}억 · 연 배당 {hy_div}억 → 부채로 볼 때와 자본으로 볼 때를 둘 다 계산
+- 신종자본증권: 잔액 {hy_bal}억 · 연 배당 {hy_div}억 → 잔액이 0이 아니거나 확인되지 않을 때만 부채/자본 두 경우를 계산
 - 수익성·빚 지표: 연간과 최근 12개월을 둘 다
 
 ## 2. 답 순서
@@ -675,23 +688,38 @@ COMMON_HEAD = """───── 공통 머리말 시작 ─────
 - 앱 적정가(이익 × 10 × 앱 보정계수)와 비교하는 이익에는 같은 보정계수를 적용할 것.
 - 인수·계약·증설 같은 외부 사건은 발표일과 완료일을 1차 출처로 적고, 끝난 일인지 진행 중인지 표시할 것.
 - 판정 기준의 입력값이 비어 있거나 원문으로 확인하지 못하면 임의로 판정하지 말고 '보류'로 적을 것.
+- 확신은 높음/중간/낮음 세 단계만 쓴다.
+- 앱 적정가 두 방식(순이익÷주식 수, EPS×10)이 20% 넘게 다르면 판정 전에 원인부터 적을 것.
+- 필요 성장률 정의: 필요 지배순이익 = 주가 × 유통주식 ÷ (10 × 보정계수).
+  이 값을 ①마지막 연간 지배순이익 ②올해 컨센서스 순이익×보정계수와 비교한다.
+- 9개월 누적 값과 3개월 단독 값을 표에 함께 적을 때는 칸마다 기간을 적는다.
+- 사실 장부 ID는 고정 목록을 쓰고, 목록에 없는 항목만 F90부터 번호를 붙인다.
+  F01 발행주식 / F02 자사주 / F03 유통주식 / F04 시가총액 / F05 누적 매출 / F06 누적 영업이익
+  / F07 누적 지배순이익 / F08 현금성자산 / F09 단기금융자산 / F10 차입금(리스 제외) / F11 리스부채
+  / F12 1년 내 만기 / F13 최근 12개월 영업현금흐름 / F14 최근 12개월 잉여현금
+- 앱 검증 경고는 최근 5년치만 확인한다. 그 이전 것은 결론에 영향이 있을 때만 다룬다.
 - 리서치 참고자료이며 투자자문이 아님.
 ───── 공통 머리말 끝 ─────"""
 
 ROLE_TEXT = {
     "num": """───── 역할 모듈: 숫자 검증 ─────
-[역할: 숫자 검증] 앱 공식 재계산(ROE×BPS÷10 = EPS×10과 같음), BPS 구성(신종자본증권·기타포괄이익·금융자산 평가),
-주식 수, 현금흐름과 차입금 만기, 앱 검증 경고의 원인을 집중 확인할 것.
+[역할: 숫자 검증] 첫 작업은 주당 단위 일치 점검(머리말 1절). 그다음 앱 공식 재계산(ROE×BPS÷10 ≈ EPS×10),
+BPS 구성(신종자본증권·기타포괄이익·금융자산 평가), 현금흐름·만기, 앱 검증 경고의 원인 순서로 확인할 것.
 ───── 끝 ─────""",
     "biz": """───── 역할 모듈: 사업·산업 ─────
-[역할: 사업·산업] 사업부별 분기 손익, 주력 제품의 가동률·판가·원가, 경쟁사 증설·감산 일정,
-최근 실적발표의 회사 발언(날짜), 고객사·전방 산업 수요를 집중 확인할 것.
+[역할: 사업·산업] 사업부별 분기 손익, 경쟁사 증설·감산 일정, 최근 실적발표의 회사 발언(날짜),
+고객사·전방 산업 수요를 집중 확인할 것.
+'가동률·판가·원가·증설'은 제조업 항목이다. 이 업종에 맞는 단위경제 지표로 바꿔 확인할 것.
+(예: 결제업이면 처리건수 점유율, 수수료율, PG 거래액 대비 매출, TRS 환급액·가맹점 수)
 사업보고서 'II. 사업의 내용'으로 실제 전방 산업을 확인하고(공시 업종코드 {ind}와 다르면 다르다고 적을 것),
 이익을 좌우하는 변수를 묻는 업종 질문 3개를 직접 만들어 답할 것.
+검증표에는 사업 관련 항목(업종코드 vs 실제 사업, 부문 구성)만 적고, 재무 숫자는 숫자 검증 역할에 맡길 것.
 ───── 끝 ─────""",
     "mkt": """───── 역할 모듈: 시장·일정 ─────
-[역할: 시장·일정] 최근 3개월 증권사 목표가·추정 변경(날짜·이유), 수급(외국인·기관·공매도·거래대금),
-조회공시·사업재편 진행 단계, 정책·규제의 현재 단계(통과/시행일), 다음 공시·배당·주총 일정을 집중 확인할 것.
+[역할: 시장·일정] 최근 3개월 증권사 목표가·추정 변경, 수급(외국인·기관·공매도·거래대금),
+조회공시·사업재편 진행 단계, 정책·규제의 현재 단계, 다음 공시·배당·주총 일정을 집중 확인할 것.
+검증표는 생략한다. 목표가·추정 변경은 증권사·날짜·이유·원문 여부를,
+수급은 KRX 확정 데이터 여부를, 정책은 발의/통과/시행일을 적을 것.
 ───── 끝 ─────""",
 }
 
@@ -739,17 +767,18 @@ COMPARE_TEMPLATE = """───── 대조 프롬프트 시작 ─────
 ───── 대조 프롬프트 끝 ─────"""
 
 
-def v42_data(conn, code, P):
+def v42_data(conn, code, P, today=None):
     """v4.2 기준 자료(factsheet) — 요청문과 화면이 같은 값을 씀"""
     from . import factsheet as fs
-    c = fs.Ctx(conn, code, P)
+    c = fs.Ctx(conn, code, P, today)
     s, h, t = fs.shares(c), fs.hybrid(c), fs.ttm(c)
     nd = fs.net_debt(c)
     cr = fs.criteria(c, s, h, t)
     return {"ctx": c, "shares": s, "hybrid": h, "ttm": t, "nd": nd, "criteria": cr,
             "x": {"shares": fs.shares_lines(s), "nd": fs.nd_lines(c), "maturity": fs.maturity_line(fs.maturity(c)),
                   "lev": fs.leverage_lines(c, t), "hybrid": fs.hybrid_lines(h, conn, code), "eps": fs.eps_check_lines(c, h),
-                  "seg_jumps": fs.segment_jumps(conn, code), "fair": fs.fair_lines(cr, s, h)}}
+                  "seg_jumps": fs.segment_jumps(conn, code), "fair": fs.fair_lines(cr, s, h),
+                  "events": fs.confirmed_events(conn, code, c.today)}}
 
 
 def _criteria_block(cr):
@@ -761,18 +790,23 @@ def build_v42(conn, code, P, tab="P", why="", today=None):
     from . import factsheet as fs
     today = today or dt.date.today()
     tab = tab if tab in TABS else "P"
-    d = v42_data(conn, code, P)
+    d = v42_data(conn, code, P, today)
     k = _known(conn, code, P, today, d["x"])
     name, ind, ind_label = k["name"], k["ind"], k["ind_label"]
     why = " ".join(str(why or "").split())[:1500]
     s, h, nd = d["shares"], d["hybrid"], d["nd"]
     n = lambda v: fs.MISSING if v is None else f"{v:,.0f}"
     head = COMMON_HEAD.format(
-        price=(f"{s['price_asof']} 종가 {s['price']:,.0f}" if s["price"] is not None else fs.MISSING),
+        price=(f"{s['price_asof']} {s.get('price_kind') or '종가'} {s['price']:,.0f}" if s["price"] is not None else fs.MISSING),
         common=n(s["common"]), pref=n(s["pref"] or 0 if s["common"] else None),
         treasury=(f"{(s['treasury_common'] or 0) + (s['treasury_pref'] or 0):,.0f}(보통 {s['treasury_common'] or 0:,.0f} · 우선 {s['treasury_pref'] or 0:,.0f})"
                   if s["common"] else fs.MISSING),
         shares_asof=(f"{s['label']} · DART 주식의 총수 현황" if s["common"] else "주식 수 자료 없음"),
+        shares_warn=("".join(
+            ([f"\n  [경고] 기준일 뒤 주식 수가 바뀜(공시 원문으로 계산): " + " → ".join(s["adj"]["steps"])
+              + f" → 유통 {s['float_all_fix']:,.0f}주. 판정 기준·조정 적정가는 이 값으로 계산함"] if s.get("adj") and s["adj"]["steps"] else [])
+            + [f"\n  [경고] {w}" for w in ((s.get("adj") or {}).get("pending", []) + (s.get("adj") or {}).get("unknown", []))]
+            + ([f"\n  {s['price_warn']}"] if s.get("price_warn") else []))),
         nd_a=n(nd["A"] if nd else None), nd_b=n(nd["B"] if nd else None),
         hy_bal=((n(h["balance"]) if h["balance"] is not None else
                  f"{fs.MISSING}(재무상태표) · 수동 입력 합 {sum(r['balance_eok'] or 0 for r in h['manual']):,.0f}" if h["manual"] else fs.MISSING)
@@ -780,7 +814,9 @@ def build_v42(conn, code, P, tab="P", why="", today=None):
         hy_div=((f"{h['annual']:,.1f}" if h["annual"] is not None else fs.MANUAL) if h["has"] else "0"))   # 근거는 자료 1 '기준 자료 — 신종자본증권'에
     crit = _criteria_block(d["criteria"])
     data = (["## 자료 1. 앱이 이미 아는 사실 (기존 2절 · 다시 찾지 않아도 됨 · 다르면 검증표에 적을 것)"] + k["lines"] +
-            ["", "## 자료 2. 이 회사가 뽑힌 이유 (기존 3절)", f"- 화면 {TABS[tab]}: {why or '(화면에서 이유를 받지 못함)'}"])
+            ["", "## 자료 2. 이 회사가 뽑힌 이유 (기존 3절)", f"- 화면 {TABS[tab]}: {why or '(화면에서 이유를 받지 못함)'}"]
+            + ([f"- 주의: 위 이유 글의 가격·%는 화면을 만든 때 값일 수 있음 — 계산은 머리말 1절 주가 {s['price']:,.0f}원 하나로 할 것"]
+               if why and s["price"] is not None else []))
     date = today.isoformat()
     parts = []
     for key, tag, label in ROLES:
