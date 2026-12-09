@@ -82,7 +82,11 @@ def _sig(note):
         return "상대 서버 오류(HTTP 5xx)"
     if re.search(r"getaddrinfo|Name or service|연결|refused|reset|URLError", n, re.I):
         return "접속 실패"
-    return re.sub(r"\d+", "#", n)[:60] or "메모 없음"
+    if "JSON" in n:
+        return "응답이 JSON이 아님(서버 점검·일시 오류 가능)"
+    if "토큰" in n:
+        return "토큰 요청 실패"
+    return re.sub(r"\s*\(\s*\d*\s*\)|\d+", "", n).strip()[:60] or "메모 없음"
 
 
 def diagnose(recs, now):
@@ -100,13 +104,13 @@ def diagnose(recs, now):
         mixed = [t for t in oks if k8[0] < t < k8[-1]]
         after = [t for t in oks if t > k8[-1]]
         hours = sorted({int(t[11:13]) for t in k8})
+        if after:
+            out.append(f"→ 마지막 8050({k8[-1][5:16]}) 뒤로 성공 {len(after)}건 — 지금 수집하는 장소의 IP는 등록돼 있음")
         if mixed:
             out.append(f"→ 8050 사이사이 성공 {len(mixed)}건이 섞여 있음: 등록된 IP와 다른 IP로 나가는 때가 있다는 뜻 "
                        f"(실패 시각대 {', '.join(f'{h}시' for h in hours[:8])}). 흔한 원인: 공유기·통신사가 공인 IP를 바꿈, IPv6로 나감, VPN·보안 프로그램, "
                        "다른 장소(회사·노트북 이동)에서 수집. 그 시각대의 공인 IPv4·IPv6를 키움 「API 사용신청」의 등록 IP와 비교할 것")
-        elif after:
-            out.append(f"→ {k8[-1][5:16]} 뒤로는 다시 성공: 그 사이에만 다른 IP였음(일시적)")
-        else:
+        elif not after:
             out.append(f"→ {k8[0][5:16]}부터 계속 8050: 그때 공인 IP가 바뀐 것 — 지금 IP를 등록해야 함")
     return out
 

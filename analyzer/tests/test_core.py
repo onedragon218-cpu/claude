@@ -1382,6 +1382,9 @@ class T(unittest.TestCase):
                  {"ok": 1, "note": None, "fetched_at": "2026-12-10 03:00:00"}, {"ok": 0, "note": e, "fetched_at": "2026-12-10 04:00:00"}]
         d = SH.diagnose(mixed, _dt.datetime(2026, 12, 10, 6))
         self.assertIn("키움 8050(IP 미등록으로 거절) 2건", d[0]); self.assertIn("섞여 있음", d[1]); self.assertIn("IPv6", d[1])
+        d2 = SH.diagnose(mixed + [{"ok": 1, "note": None, "fetched_at": "2026-12-10 05:00:00"}], _dt.datetime(2026, 12, 10, 6))
+        self.assertTrue(any("지금 수집하는 장소의 IP는 등록돼 있음" in x for x in d2))
+        self.assertEqual(SH._sig("HTTP 요청 실패 (500): API 응답이 JSON 형식이 아닙니다."), "응답이 JSON이 아님(서버 점검·일시 오류 가능)")
         cont = [{"ok": 1, "note": None, "fetched_at": "2026-12-10 01:00:00"}, {"ok": 0, "note": e, "fetched_at": "2026-12-10 02:00:00"},
                 {"ok": 0, "note": e, "fetched_at": "2026-12-10 04:00:00"}]
         self.assertIn("부터 계속 8050", SH.diagnose(cont, _dt.datetime(2026, 12, 10, 6))[-1])
