@@ -1191,6 +1191,31 @@ class T(unittest.TestCase):
         self.assertIn("### 확정 사건", t0); self.assertIn("계산은 머리말 1절 주가", t0)
         conn.close()
 
+    def test_question_prompts(self):
+        """핵심 질문 만들기·대조(2026-12-09): 입력 자료(분기 단독은 빼기 계산값) · 나무 7개 · 예시 회사 자신이면 그 예시 뺌 · 역할 모듈 '업종 질문 3개' 줄 대체"""
+        import shutil, datetime as _d
+        from analyzer import pipeline, research
+        tmp = tempfile.mkdtemp(); path = os.path.join(tmp, "k.db"); shutil.copy(os.path.join(config.DATA_DIR, "analyzer.db"), path)
+        conn, code = _make_fakekolon(path)
+        P = config.periods(2026); pipeline.compute(conn, code, P)
+        r = research.build_v42(conn, code, P, "P", "", today=_d.date(2026, 12, 9))
+        keys = [p["key"] for p in r["parts"]]
+        self.assertEqual(keys[-2:], ["q", "qcmp"])
+        q = r["parts"][-2]["text"]
+        self.assertIn("요청 번호: P-T20110-2026-12-09-질문", q); self.assertIn("수수료형 (결제·플랫폼·중개)", q)
+        self.assertIn("부문별 영업이익: [미수집]", q); self.assertIn("3분기 누적 매출", q)
+        self.assertIn("2026E: 매출", q); self.assertIn("[예시 2 · 수수료형 · 나이스정보통신]", q)
+        self.assertIn("[답 C]", r["parts"][-1]["text"]); self.assertIn("채택 후보", r["parts"][-1]["text"])
+        self.assertNotIn("업종 질문 3개", r["parts"][1]["text"]); self.assertIn("핵심 질문은 이 요청에서 만들지 말 것", r["parts"][1]["text"])
+        old = research.QUESTION_EXAMPLES
+        try:
+            research.QUESTION_EXAMPLES = (old[0], (code, old[1][1]))
+            q2 = research.question_parts(conn, code, P, "가상인더", "P", _d.date(2026, 12, 9))[0]["text"]
+        finally:
+            research.QUESTION_EXAMPLES = old
+        self.assertNotIn("KIS 편입 뒤에도", q2); self.assertIn("이 회사를 시험하는 중이라", q2); self.assertIn("메디톡스", q2)
+        conn.close()
+
     def test_news_google_429_is_throttle_not_breakage(self):
         """구글 뉴스 HTTP 429 = 일시 차단: 쉬는 동안 요청 안 보냄 · 출처 경보 대신 '일시 차단' 표시 · 3일 넘게 성공이 없으면 그때 경보"""
         import datetime as _dt, io, urllib.error
@@ -1350,7 +1375,7 @@ class T(unittest.TestCase):
         P = config.periods(2026); pipeline.compute(conn, code, P)
         n0 = conn.execute("SELECT COUNT(*) FROM facts").fetchone()[0]
         r = research.build_v42(conn, code, P, "P", "이유 한 줄", __import__("datetime").date(2026, 12, 7))
-        self.assertEqual([p["key"] for p in r["parts"]], ["num", "biz", "mkt", "cmp", "fol"])
+        self.assertEqual([p["key"] for p in r["parts"]], ["num", "biz", "mkt", "cmp", "fol", "q", "qcmp"])
         for p, tag, role in zip(r["parts"][:3], ("숫자검증", "사업산업", "시장일정"), ("숫자 검증", "사업·산업", "시장·일정")):
             t = p["text"]
             self.assertIn(f"요청 번호: P-{code}-2026-12-07-{tag} · 조사양식 v4.2", t)

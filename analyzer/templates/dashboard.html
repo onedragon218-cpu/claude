@@ -1580,7 +1580,7 @@ let RP = null;   // {tab, code, why, name, ver, parts, cur}
 function rpOpen(title, text){ $('#rp-title').textContent = title; RP = null; $('#rp-parts').innerHTML = ''; $('#rp-hint').textContent = ''; $('#rp-hy').style.display = 'none'; $('#rp-hya').style.display = 'none';
   $('#rp-text').value = text; $('#rp-chars').textContent = text ? `${text.length.toLocaleString('ko-KR')}자` : ''; $('#rp-msg').textContent = ''; $('#rp-modal').classList.add('on'); }
 const RP_HINT = {num:'① 숫자 검증 · ② 사업·산업 · ③ 시장·일정 — 세 글을 각각 다른 AI(또는 새 대화)에 붙여 넣으세요.', biz:'① 숫자 검증 · ② 사업·산업 · ③ 시장·일정 — 세 글을 각각 다른 AI(또는 새 대화)에 붙여 넣으세요.', mkt:'① 숫자 검증 · ② 사업·산업 · ③ 시장·일정 — 세 글을 각각 다른 AI(또는 새 대화)에 붙여 넣으세요.',
-  cmp:'세 답을 받은 뒤: 이 글 끝의 [답변 1]~[답변 3] 아래에 답을 붙여 새 대화에 넣으세요.', fol:'대조 답이 만든 후속 질문의 형식입니다(빈칸은 대조 단계에서 채움).', all:'v4.1 한 장짜리 요청문입니다.'};
+  cmp:'세 답을 받은 뒤: 이 글 끝의 [답변 1]~[답변 3] 아래에 답을 붙여 새 대화에 넣으세요.', fol:'대조 답이 만든 후속 질문의 형식입니다(빈칸은 대조 단계에서 채움).', q:'같은 글을 3번(같은 AI의 새 대화 3번 또는 다른 AI 3개) 돌리세요. 답 3개를 "핵심 질문 대조"에 붙입니다.', qcmp:'[답 A]~[답 C] 아래에 핵심 질문 답 3개를 붙여 새 대화에 넣으세요. 2번 이상 나온 질문이 채택 후보 — 최종 승인은 직접 하세요.', all:'v4.1 한 장짜리 요청문입니다.'};
 function rpShow(i){ if (!RP) return; RP.cur = i; const p = RP.parts[i];
   $('#rp-parts').querySelectorAll('button').forEach((b, j) => b.classList.toggle('on', j === i));
   $('#rp-text').value = p.text; $('#rp-chars').textContent = `${p.text.length.toLocaleString('ko-KR')}자`; $('#rp-hint').textContent = RP_HINT[p.key] || ''; $('#rp-msg').textContent = ''; }

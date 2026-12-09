@@ -711,8 +711,8 @@ BPS 구성(신종자본증권·기타포괄이익·금융자산 평가), 현금�
 고객사·전방 산업 수요를 집중 확인할 것.
 '가동률·판가·원가·증설'은 제조업 항목이다. 이 업종에 맞는 단위경제 지표로 바꿔 확인할 것.
 (예: 결제업이면 처리건수 점유율, 수수료율, PG 거래액 대비 매출, TRS 환급액·가맹점 수)
-사업보고서 'II. 사업의 내용'으로 실제 전방 산업을 확인하고(공시 업종코드 {ind}와 다르면 다르다고 적을 것),
-이익을 좌우하는 변수를 묻는 업종 질문 3개를 직접 만들어 답할 것.
+사업보고서 'II. 사업의 내용'으로 실제 전방 산업을 확인할 것(공시 업종코드 {ind}와 다르면 다르다고 적을 것).
+(핵심 질문은 이 요청에서 만들지 말 것 — 따로 '핵심 질문 만들기' 프롬프트로 만든다)
 검증표에는 사업 관련 항목(업종코드 vs 실제 사업, 부문 구성)만 적고, 재무 숫자는 숫자 검증 역할에 맡길 것.
 ───── 끝 ─────""",
     "mkt": """───── 역할 모듈: 시장·일정 ─────
@@ -765,6 +765,171 @@ COMPARE_TEMPLATE = """───── 대조 프롬프트 시작 ─────
 
 [답변 3]
 ───── 대조 프롬프트 끝 ─────"""
+
+
+QUESTION_TEMPLATE = """───── 핵심 질문 만들기 시작 ─────
+# 핵심 질문 만들기 — {name}({code})
+요청 번호: {tab}-{code}-{date}-질문 · 만든 곳: 재무분석 앱 · 같은 글을 3번(같은 AI 3번 또는 다른 AI 3개) 돌린 뒤 '핵심 질문 대조'에 붙일 것
+
+## 입력 자료 (앱이 채움 · 없는 칸은 [미수집])
+- 매출 구성: {seg}
+- 부문별 영업이익: [미수집] → 사업보고서·분기보고서 원문에서 찾되, 못 찾으면 [미확인]
+- 최근 분기 실적(연결, 억원): {qtr}
+- 컨센서스 2년치(증권사 평균 원래 값, 억원):
+{cons}
+- 최근 6개월 공시 제목:
+{disc}
+- 업종 분류: {ind}
+
+## 할 일 (순서대로)
+1. 아래 나무 중 하나를 고르고, 고른 이유를 한 줄로 적는다.
+   - 일반 (제조·서비스): 매출(물량×가격) → 이익률(가격−원가−고정비) → ROE(이익률×회전율×부채)
+   - 수수료형 (결제·플랫폼·중개): 매출(거래액×수수료율) → 이익률(수수료율−처리원가) → ROE
+   - 금융: 이자마진·대손비용·자본비율 → ROE
+   - 지주: 핵심 자회사 가치 + 순자산 대비 할인율
+   - 적자 바이오: 임상·허가 일정 + 현금으로 버틸 수 있는 기간(분기 수)
+   - 경기 민감 (철강·화학·정유·해운): 스프레드·운임
+   - 수주 (건설·조선): 수주잔고 + 원가율
+2. 나무의 가지마다 영향과 불확실성을 아래 기준으로 평가해 표로 보여 준다.
+   - 영향 높음: 이 가지가 바뀌면 2년 뒤 영업이익(적자 기업은 기업가치)이 20% 넘게 달라짐
+     / 중간: 5~20% / 낮음: 5% 미만
+   - 불확실성 높음: 결과를 정할 사건이 아직 일어나지 않았거나 전망이 갈림
+     / 낮음: 이미 숫자로 확인됨
+   - 평가마다 근거를 한 줄로 적는다.
+3. 영향과 불확실성이 둘 다 '높음'인 가지만 질문으로 만든다. 최대 3개.
+   4개 이상 필요해 보이면 '이해 어려움'으로 적고 멈춘다.
+   '높음·높음'이 하나도 없으면 '핵심 질문 없음 — 가격 판단만 남음'으로 적는다.
+4. 질문마다 아래를 붙인다.
+   - 신호 3개: 공시·분기보고서 또는 공식 통계·지수(출처명 명시)로 확인할 수 있는 것.
+     현재 값 / 맞아 가는 쪽 / 틀려 가는 쪽을 적는다.
+   - 버리는 조건 1개: 날짜나 숫자가 들어가야 한다.
+   - 첫 확인일
+
+## 숫자 규칙
+- 현재 값은 입력 자료에 있는 값을 우선 쓴다.
+- 입력에 없는 값은 출처 종류(원문 공시 / 공식 통계 / 회사 발언 / 언론)와 기준일을 붙인다.
+- 찾지 못하면 [미확인]으로 적는다. 추정값을 현재 값처럼 쓰지 않는다.
+
+## 질문 검사 기준 (하나라도 어기면 다시 만든다)
+- 예/아니오로 답할 수 있다.
+- 2년 안에 판가름 난다. 더 걸리면 중간 단계로 바꾼다
+  (예: '허가를 받을까' → '심사를 시작하게 할까').
+- 공시·분기보고서 또는 공식 통계·지수로 확인할 수 있다.
+- 이미 결론 난 사실이 아니다.
+- 회사 홍보 문구를 그대로 옮기지 않았다.
+
+## 출력 형식
+| 질문 | 신호 1·2·3 (현재 값 / 맞아 가는 쪽 / 틀려 가는 쪽) | 버리는 조건 | 첫 확인일 |
+그리고 질문마다 '이 질문의 약점'을 한 줄 적는다.
+
+## 예시 (형식과 수준만 참고. 질문 유형을 따라 하지 말 것)
+{examples}
+
+리서치 참고자료이며 투자자문이 아님.
+───── 핵심 질문 만들기 끝 ─────"""
+
+QUESTION_EXAMPLES = (
+    ("", """[예시 1 · 적자 바이오형에 가까운 허가 일정형 · 메디톡스]
+- 질문: 2027년 안에 MT10109L의 미국 허가 신청을 다시 내고, FDA가 심사를 시작하게 만들 수 있을까?
+- 신호: ① 재제출 공시 (9월 30일 기준 '제출 예정' · 분기보고서)
+        ② 분기 제품 매출 (2026년 3분기 512.2억 · 분기보고서)
+        ③ 누적 영업이익률 (2026년 1~9월 14.7% · 분기보고서)
+- 버리는 조건: 2027년 반기보고서까지 재제출 공시가 없거나, 다시 접수가 거절되면
+- 약점: 미국에서 돈을 벌 수 있는지는 보지 않는다."""),
+    ("036800", """[예시 2 · 수수료형 · 나이스정보통신]
+- 질문: KIS 편입 뒤에도 2027년 연간 영업이익률이 2025년(5.1%)보다 높게 유지될까?
+- 신호: ① VAN 처리건수 합산 점유율 (2026년 3분기 42.6% · 분기보고서, VAN협회 자료 인용)
+        ② 분기 영업이익률 (2026년 3분기 5.74% · 분기보고서)
+        ③ 카드수수료 재산정 발표 (금융위원회 보도자료)
+- 버리는 조건: 분기 영업이익률이 2분기 연속 5% 미만이거나, 합산 점유율이 40% 미만이면
+- 약점: PG 부문의 이익 기여가 공시되지 않아, VAN과 PG 중 어디서 이익이 나는지 구분하지 못한다."""),
+)   # (그 회사를 시험할 때 뺄 종목코드, 글) — 예시 회사 자신의 요청문에서는 그 예시를 자동으로 뺌(정답을 미리 보여 주지 않게)
+
+QUESTION_COMPARE = """───── 핵심 질문 대조 시작 ─────
+# 핵심 질문 대조 — {name}({code})
+요청 번호: {tab}-{code}-{date}-질문대조
+
+아래는 같은 '핵심 질문 만들기' 프롬프트에 대한 답 3개입니다.
+
+[답 A]
+
+[답 B]
+
+[답 C]
+
+## 할 일
+1. 세 답의 질문을 '뜻'으로 묶는다. 문장이 달라도 같은 원인과 같은 판가름 조건을 물으면 같은 질문이다.
+2. 묶음마다 몇 개의 답에 나왔는지 센다.
+   - 2개 이상: '채택 후보'
+   - 1개: '후보'
+3. 채택 후보마다 세 답의 신호와 버리는 조건 가운데 가장 구체적이고, 출처가 확인된 것을 고른다.
+   현재 값이 답마다 다르면 둘 다 적고 [불일치]로 표시한다.
+4. 세 답이 고른 나무가 서로 다르면 그 사실을 맨 위에 적는다.
+
+## 출력 형식
+| 구분(채택 후보/후보) | 질문 | 나온 답(A·B·C) | 신호 3개 | 버리는 조건 | [불일치] 여부 |
+
+## 주의
+- 세 답이 모두 같아도 정답이라는 보장은 없다. 같은 방향으로 함께 틀릴 수 있다.
+  최종 판단은 사용자가 한다.
+
+리서치 참고자료이며 투자자문이 아님.
+───── 핵심 질문 대조 끝 ─────"""
+
+
+def question_inputs(conn, code, P, today, d=None):
+    """핵심 질문 만들기 입력 자료(앱 DB 값만 · 없으면 [미수집])"""
+    from . import factsheet as fs
+    c = (d or {}).get("ctx") or fs.Ctx(conn, code, P, today)
+    D, cy = c.D, c.cy
+    per = D.latest_interim()
+    prev = {"Q3": "H1", "H1": "Q1"}.get(per)
+    lab = {"Q1": "1분기", "H1": "반기", "Q3": "3분기"}
+    q = fs.MISSING + "(올해 분기 실적 없음)"
+    if per:
+        rv, op = D.eok(cy, "acc_revenue", per), D.eok(cy, "acc_op", per)
+        q = f"{cy} {lab[per]} 누적 매출 {_n(rv)} · 영업이익 {_n(op)}"
+        if prev:
+            rv0, op0 = D.eok(cy, "acc_revenue", prev), D.eok(cy, "acc_op", prev)
+            q += f" / 직전 보고서({lab[prev]}) 누적 매출 {_n(rv0)} · 영업이익 {_n(op0)}"
+            if None not in (rv, op, rv0, op0):
+                q += (f" → {lab[per][0]}분기 단독(빼기 · 계산값) 매출 {_n(rv - rv0)} · 영업이익 {_n(op - op0)}"
+                      + (f" · 영업이익률 {(op - op0) / (rv - rv0):.1%}" if rv - rv0 else ""))
+            else:
+                q += " → 한쪽 값이 없어 분기 단독 값은 [미수집]"
+        else:
+            q += " (1분기는 누적 = 분기 단독)"
+    by = _cons_by_year(conn, code)
+    cons = []
+    for y in (cy, cy + 1):
+        m = by.get(y) or {}
+        g = lambda k: (m.get(k) or {}).get("value")
+        if not m:
+            cons.append(f"  - {y}E: {fs.MISSING}")
+            continue
+        r0 = next(iter(m.values()))
+        cons.append(f"  - {y}E: 매출 {_n(g('revenue'))} · 영업이익 {_n(g('op_income'))} · 순이익 {_n(g('net_income'))} ({r0['as_of']} · {r0['provider']})")
+    row = conn.execute("SELECT induty_code FROM companies WHERE stock_code=?", (code,)).fetchone()
+    ind = row["induty_code"] if row else None
+    from . import peerrank
+    lv = peerrank._levels(ind)
+    ind_label = lv[1][1] if len(lv) > 1 else (lv[0][1] if lv else "업종코드 없음")
+    seg = _segments(conn, code)
+    return {"seg": (fs.MISSING + seg) if seg.startswith("(") else seg, "qtr": q, "cons": "\n".join(cons),
+            "disc": "\n".join("  " + x for x in _disclosures(conn, code, (today - dt.timedelta(days=183)).isoformat())),
+            "ind": f"{ind_label} (업종코드 {ind or '–'})"}
+
+
+def question_parts(conn, code, P, name, tab, today, d=None):
+    """[핵심 질문 만들기, 핵심 질문 대조] 두 부분"""
+    x = question_inputs(conn, code, P, today, d)
+    ex = [t for skip, t in QUESTION_EXAMPLES if skip != code]
+    skipped = [t.splitlines()[0] for skip, t in QUESTION_EXAMPLES if skip == code]
+    exs = "\n\n".join(ex) + (f"\n\n(이 회사를 시험하는 중이라 {', '.join(skipped)}는 뺌)" if skipped else "")
+    date = today.isoformat()
+    return [{"key": "q", "title": "핵심 질문 만들기",
+             "text": QUESTION_TEMPLATE.format(name=name, code=code, tab=tab, date=date, examples=exs, **x)},
+            {"key": "qcmp", "title": "핵심 질문 대조", "text": QUESTION_COMPARE.format(name=name, code=code, tab=tab, date=date)}]
 
 
 def v42_data(conn, code, P, today=None):
@@ -830,6 +995,7 @@ def build_v42(conn, code, P, tab="P", why="", today=None):
     parts.append({"key": "cmp", "title": "대조 프롬프트",
                   "text": COMPARE_TEMPLATE.format(name=name, code=code, date=date, tab=tab, ver=VERSION42, follow=follow, criteria=crit)})
     parts.append({"key": "fol", "title": "후속 템플릿", "text": follow})
+    parts += question_parts(conn, code, P, name, tab, today, d)
     for i, (key, tag, label) in enumerate(ROLES):
         parts[i]["title"] = f"조사 {'①②③'[i]} {label}"
     from .collectors import dart_hybrid
