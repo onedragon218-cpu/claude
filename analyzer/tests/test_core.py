@@ -1373,6 +1373,28 @@ class T(unittest.TestCase):
         self.assertEqual(p["items"][1]["name"], "나이스정보통신 PG"); self.assertAlmostEqual(p["items"][1]["pct"], 55.84, 1)
         self.assertIsNone(M.product_mix(prod.replace("146,816", "100,000"), 1001610442000.0)[0])   # 품목 합 ≠ 합계
 
+    def test_source_diagnose_kiwoom_8050_and_ssl(self):
+        """2026-12-10: 키움 8050이 성공과 섞이면 'IP가 번갈아 바뀜', 어느 시각부터 계속이면 'IP가 바뀜' · 인증서 오류 시각에 다른 출처가 정상이면 그 사이트 쪽"""
+        import datetime as _dt
+        from analyzer import sourcehealth as SH
+        e = "단말기 인증에 실패했습니다 (8050): IP가 등록되지 않았습니다"
+        mixed = [{"ok": 1, "note": None, "fetched_at": "2026-12-10 01:00:00"}, {"ok": 0, "note": e, "fetched_at": "2026-12-10 02:00:00"},
+                 {"ok": 1, "note": None, "fetched_at": "2026-12-10 03:00:00"}, {"ok": 0, "note": e, "fetched_at": "2026-12-10 04:00:00"}]
+        d = SH.diagnose(mixed, _dt.datetime(2026, 12, 10, 6))
+        self.assertIn("키움 8050(IP 미등록으로 거절) 2건", d[0]); self.assertIn("섞여 있음", d[1]); self.assertIn("IPv6", d[1])
+        cont = [{"ok": 1, "note": None, "fetched_at": "2026-12-10 01:00:00"}, {"ok": 0, "note": e, "fetched_at": "2026-12-10 02:00:00"},
+                {"ok": 0, "note": e, "fetched_at": "2026-12-10 04:00:00"}]
+        self.assertIn("부터 계속 8050", SH.diagnose(cont, _dt.datetime(2026, 12, 10, 6))[-1])
+        tmp = tempfile.mkdtemp(); conn = db.connect(os.path.join(tmp, "s.db"))
+        ins = "INSERT INTO fetch_log (source,key,stock_code,fetched_at,ok,n_items,note) VALUES (?,?,?,?,?,?,?)"
+        conn.execute(ins, ("canary", "WiseReport 컨센서스", "005930", "2026-12-10 04:50:00", 0, 0,
+                           "ConsensusUnavailable: WiseReport 접속 실패: <urlopen error [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: self-signed certificate in certificate chain"))
+        conn.execute(ins, ("dart_report", "x", "000020", "2026-12-10 04:55:00", 1, 3, None))
+        conn.commit()
+        row = next(r for r in SH.status(conn, _dt.datetime(2026, 12, 10, 6, 27))["rows"] if r["name"] == "WiseReport 컨센서스")
+        self.assertTrue(any("이 사이트 쪽" in x and "DART 재무제표 성공 1" in x for x in row["diag"]))
+        self.assertNotIn("_recs", row)
+
     def test_news_google_429_is_throttle_not_breakage(self):
         """구글 뉴스 HTTP 429 = 일시 차단: 쉬는 동안 요청 안 보냄 · 출처 경보 대신 '일시 차단' 표시 · 3일 넘게 성공이 없으면 그때 경보"""
         import datetime as _dt, io, urllib.error

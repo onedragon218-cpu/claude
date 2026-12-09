@@ -69,6 +69,48 @@ def run_canary(conn, force=False):
     return out
 
 
+def _sig(note):
+    """실패 메모 → 원인 묶음 이름(숫자·종목코드는 빼고)"""
+    n = str(note or "")
+    if "8050" in n:
+        return "키움 8050(IP 미등록으로 거절)"
+    if "CERTIFICATE_VERIFY_FAILED" in n or "certificate verify failed" in n:
+        return "인증서 검증 실패(SSL)"
+    if re.search(r"timed out|시간 초과|timeout", n, re.I):
+        return "응답 시간 초과"
+    if re.search(r"HTTP Error 5\d\d|HTTP 5\d\d", n):
+        return "상대 서버 오류(HTTP 5xx)"
+    if re.search(r"getaddrinfo|Name or service|연결|refused|reset|URLError", n, re.I):
+        return "접속 실패"
+    return re.sub(r"\d+", "#", n)[:60] or "메모 없음"
+
+
+def diagnose(recs, now):
+    """최근 7일 실패를 원인별로 묶고, 키움 8050은 성공과의 시간 관계로 원인을 좁힘(2026-12-10). 반환: [문장]"""
+    fails = [r for r in recs if _is_fail(r)]
+    if not fails:
+        return []
+    groups = {}
+    for r in fails:
+        groups.setdefault(_sig(r["note"]), []).append(r["fetched_at"])
+    out = [f"{k} {len(v)}건({min(v)[5:16]} ~ {max(v)[5:16]})" for k, v in sorted(groups.items(), key=lambda x: -len(x[1]))[:4]]
+    k8 = sorted(groups.get("키움 8050(IP 미등록으로 거절)", []))
+    if k8:
+        oks = sorted(r["fetched_at"] for r in recs if r["ok"])
+        mixed = [t for t in oks if k8[0] < t < k8[-1]]
+        after = [t for t in oks if t > k8[-1]]
+        hours = sorted({int(t[11:13]) for t in k8})
+        if mixed:
+            out.append(f"→ 8050 사이사이 성공 {len(mixed)}건이 섞여 있음: 등록된 IP와 다른 IP로 나가는 때가 있다는 뜻 "
+                       f"(실패 시각대 {', '.join(f'{h}시' for h in hours[:8])}). 흔한 원인: 공유기·통신사가 공인 IP를 바꿈, IPv6로 나감, VPN·보안 프로그램, "
+                       "다른 장소(회사·노트북 이동)에서 수집. 그 시각대의 공인 IPv4·IPv6를 키움 「API 사용신청」의 등록 IP와 비교할 것")
+        elif after:
+            out.append(f"→ {k8[-1][5:16]} 뒤로는 다시 성공: 그 사이에만 다른 IP였음(일시적)")
+        else:
+            out.append(f"→ {k8[0][5:16]}부터 계속 8050: 그때 공인 IP가 바뀐 것 — 지금 IP를 등록해야 함")
+    return out
+
+
 def status(conn, now=None):
     """출처별 상태. 반환: {'rows': [...], 'alarms': [...], 'offline': bool}"""
     now = now or dt.datetime.now()
@@ -109,7 +151,27 @@ def status(conn, now=None):
         elif len(r1) >= 5 and ok1 / len(r1) < 0.5:
             why = f"최근 24시간 성공 {ok1}/{len(r1)}"
         row["alarm"] = why
+        row["diag"] = diagnose(recs, now)
+        row["_recs"] = recs
         rows.append(row)
+    # 시험 수집이 인증서 오류로 실패: 같은 시각(±30분)에 다른 출처는 성공했는지 → 한 사이트만의 문제인지 이 PC 쪽 문제인지
+    for row in rows:
+        can = row["canary"]
+        if can and not can["ok"] and re.search(r"CERTIFICATE_VERIFY_FAILED|certificate verify failed", str(can["note"] or "")):
+            t = dt.datetime.fromisoformat(can["at"])
+            lo, hi = (t - dt.timedelta(minutes=30)).strftime("%Y-%m-%d %H:%M:%S"), (t + dt.timedelta(minutes=30)).strftime("%Y-%m-%d %H:%M:%S")
+            near = {o["name"]: (sum(1 for r in o["_recs"] if lo <= r["fetched_at"] <= hi and r["ok"]),
+                                sum(1 for r in o["_recs"] if lo <= r["fetched_at"] <= hi and _is_fail(r))) for o in rows if o is not row}
+            okn = [f"{k} 성공 {a}" for k, (a, b) in near.items() if a]
+            badn = [f"{k} 실패 {b}" for k, (a, b) in near.items() if b]
+            row["diag"].append("→ 인증서 검증 실패: 받은 인증서 묶음 끝이 이 PC가 믿지 않는 자체 서명 인증서라는 뜻. "
+                               + (f"같은 시각(±30분) 다른 출처는 정상({', '.join(okn[:4])}) → 이 사이트 쪽 인증서 교체 또는 이 사이트만 가로채는 보안 프로그램·통신사 차단 페이지일 가능성"
+                                  if okn and not badn else
+                                  f"같은 시각 다른 출처도 실패({', '.join(badn[:4])}) → 이 PC·공유기 쪽(백신 HTTPS 검사, 공유기 점검, 공용 와이파이 로그인 화면) 가능성"
+                                  if badn else "같은 시각에 다른 출처 기록이 없어 어느 쪽인지 가리지 못함")
+                               + " · 시험 수집은 2시간 뒤 다시 하므로 다음 결과로 일시적인지 확인")
+    for row in rows:
+        row.pop("_recs", None)
     bad = [r for r in rows if r["alarm"]]
     tried = [r for r in rows if r["n1"] or r["canary"]]
     offline = len(tried) >= 3 and len(bad) == len(tried)          # 모든 출처가 같이 실패 → 인터넷 연결 문제일 가능성
