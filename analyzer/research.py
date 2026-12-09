@@ -187,7 +187,7 @@ def _cons_by_year(conn, code):
     return by
 
 
-def _consensus(conn, code, P):
+def _consensus(conn, code, P, short=False):
     cy = P["current"]
     by = _cons_by_year(conn, code)
     ys = [y for y in (cy, cy + 1, cy + 2) if y in by]
@@ -214,7 +214,8 @@ def _consensus(conn, code, P):
         L.append(f"| {y}E | {_n(g('revenue'))} | {wf('op_income')} | {wf('net_income')} | {wf('eps')} | {_n(g('bps'))} | "
                  f"{_n(g('roe'), 1, '%')} | {ntxt} | {anyr['as_of']} · {anyr['provider']} |")
     fs = sorted({(F.get((y, 'eps')) or (None, None))[1] for y in ys} - {None})
-    L.append(f"- [보정] = 원래 값 × 앱 보정계수(컨센서스 실제 달성률 가운데값 0.83, 3개월 사이 5% 넘게 하향이면 0.73)" + (f" · {'; '.join(fs)[:200]}" if fs else ""))
+    L.append("- [보정] = 원래 값 × 앱 보정계수(근거는 판정 기준 5번째 줄)" if short else
+             f"- [보정] = 원래 값 × 앱 보정계수(컨센서스 실제 달성률 가운데값 0.83, 3개월 사이 5% 넘게 하향이면 0.73)" + (f" · {'; '.join(fs)[:200]}" if fs else ""))
     # 변화: 영업이익·EPS 컨센서스가 3·6·12개월 전보다 얼마나 바뀌었나. 판정 기준 4번째 줄·보정계수와 같은 계산(report.consensus_trend:
     # 월말 값끼리 비교)을 씀 — 예전엔 여기만 '오늘 − 90일' 방식이라 같은 요청문 안에서 숫자가 달랐음(2026-12-08 수정)
     from .report import consensus_trend
@@ -391,25 +392,58 @@ def _segments(conn, code):
     return f"{asof} 기준 · " + ", ".join(f"{m['name']} {m['pct']:.1f}%" for m in mix if m.get("pct") is not None) + f" (출처 {mix[0].get('source') or '–'})"
 
 
-def _disclosures(conn, code, since):
-    out = []
+FIX_TITLE = re.compile(r"^\s*\[(기재|첨부|발행조건)?정정\]\s*")
+
+
+TYPE_MIX = {"제품", "상품", "서비스", "용역", "기타", "임대", "공사", "수수료", "제품매출", "상품매출", "기타매출", "용역매출"}
+
+
+def seg_is_type_mix(conn, code):
+    """WiseReport 구성비가 사업부가 아니라 매출 유형(제품/상품/서비스)만으로 돼 있으면 True(C5·N8 임시 표시)"""
+    from . import segments
+    try:
+        _, mix = segments.latest_mix(conn, code)
+    except Exception:          # noqa: BLE001
+        return False
+    names = {re.sub(r"\s|\(.*?\)", "", m.get("name") or "") for m in (mix or [])}
+    return bool(names) and names <= TYPE_MIX
+
+
+def _disclosures(conn, code, since, fold=False):
+    """fold=True(v4.3 C4): 정정 공시를 한 줄로 묶음(날짜 범위 · 건수 · 원래 보고서 이름)"""
+    out, fixes = [], []
     for r in conn.execute("SELECT rcept_dt d, report_nm t, rcept_no n FROM disclosures WHERE stock_code=? AND rcept_dt>=? "
                           "UNION SELECT rcept_dt d, title t, rcept_no n FROM events WHERE stock_code=? AND rcept_dt>=? ORDER BY d DESC LIMIT 25",
                           (code, since.replace("-", ""), code, since.replace("-", ""))):
         d = str(r["d"] or "")
         d = f"{d[:4]}-{d[4:6]}-{d[6:8]}" if len(d) == 8 and d.isdigit() else d
+        if fold and FIX_TITLE.match(r["t"] or ""):
+            fixes.append((d, FIX_TITLE.sub("", r["t"]).strip()))
+            continue
         out.append(f"- {d} {r['t']} (접수번호 {r['n']})")
+    if fixes:
+        names = list(dict.fromkeys(t for _, t in sorted(fixes)))
+        ds = sorted(d for d, _ in fixes)
+        out.append(f"- {ds[0]}" + (f"~{ds[-1]}" if ds[-1] != ds[0] else "") + f" 정정 공시 {len(fixes)}건(한 줄로 묶음): "
+                   + ", ".join(names[:8]) + (f" 외 {len(names) - 8}" if len(names) > 8 else "")
+                   + " — 숫자를 고친 정정이면 앱은 고친 값을 씀")
     return out or ["(최근 6개월 공시 기록 없음 — DART 키가 없거나 아직 받지 않음)"]
 
 
 _SPAM = re.compile(r"카지노|바카라|토토|슬롯|먹튀|홀덤|파워볼|https?://|www\.|\.(com|net|xyz|top)\b", re.I)
 
 
-def _news(conn, code, since):
-    """최근 뉴스 제목. 광고·도박 글(카지노·토토·주소가 든 제목)은 뺌(2026-12-07 — 요청문에 섞여 들어간 것을 확인)"""
+def _news(conn, code, since, names=None, limit=20):
+    """최근 뉴스 제목. 광고·도박 글(카지노·토토·주소가 든 제목)은 뺌(2026-12-07 — 요청문에 섞여 들어간 것을 확인).
+    names(v4.3 C3): 제목에 회사 이름이 든 것만(띄어쓰기 무시) · limit개까지"""
+    keys = [re.sub(r"\s|\(주\)|㈜|주식회사", "", n) for n in (names or []) if n]
+    keys = [k for k in keys if len(k) >= 2]
     out = [f"- {str(r['published'])[:10]} {r['title']}{(' · ' + r['press']) if r['press'] else ''}"
-           for r in conn.execute("SELECT published, title, press FROM news WHERE stock_code=? AND published>=? ORDER BY published DESC LIMIT 60",
-                                 (code, since)) if not _SPAM.search(r["title"] or "")][:20]
+           for r in conn.execute("SELECT published, title, press FROM news WHERE stock_code=? AND published>=? ORDER BY published DESC LIMIT 200",
+                                 (code, since)) if not _SPAM.search(r["title"] or "")
+           and (not keys or any(k in re.sub(r"\s", "", r["title"] or "") for k in keys))][:limit]
+    if keys:
+        return out or [f"(최근 3개월 뉴스 중 제목에 '{keys[0]}'가 든 기사 없음)"]
     return out or ["(최근 3개월 뉴스 기록 없음)"]
 
 
@@ -494,7 +528,7 @@ def _hanjang(conn, code):
     return L
 
 
-def _known(conn, code, P, today, x=None):
+def _known(conn, code, P, today, x=None, v43=False):
     """2절 '앱이 이미 아는 사실' 본문(v4.1·v4.2 공통). x = v4.2 추가 자료(dict) — None이면 v4.1과 글자 하나 다르지 않게 만든다"""
     c = conn.execute("SELECT name, induty_code FROM companies WHERE stock_code=?", (code,)).fetchone()
     if not c:
@@ -529,7 +563,7 @@ def _known(conn, code, P, today, x=None):
         L += [f"  - ⚠ {m}" for m in x["seg_jumps"]]
     L += ["", "### 최근 실적 (DART 사업보고서, 연결 기준 우선, 나중에 고쳐 실은 숫자 · EPS·BPS는 지금 주식 수 기준, 금액 억원)"] + fin + \
         ([f"- {part}"] if part else []) + ([rem] if rem else []) + [
-        "", "### 컨센서스 (증권사 평균, 원래 값 · [ ] 안은 앱 보정값)"] + _consensus(conn, code, P)
+        "", "### 컨센서스 (증권사 평균, 원래 값 · [ ] 안은 앱 보정값)"] + _consensus(conn, code, P, short=v43)
     if x and x["fair"]:
         L += ["", "### 조정 적정가 (신종자본증권 배당 차감 · 판정 기준 3번째 줄의 계산)"] + x["fair"]
     if flags:
@@ -543,11 +577,14 @@ def _known(conn, code, P, today, x=None):
     va = _validation(conn, code, (cy - 5) if x else None)
     if va:
         L += ["", "### 앱 검증에서 걸린 항목 (DART·컨센서스 숫자 대조 경고)"] + va
-    L += ["", "### 최근 6개월 공시 (제목)"] + _disclosures(conn, code, s6)
-    L += ["", "### 최근 3개월 뉴스 (제목)"] + _news(conn, code, s3)
+    L += ["", "### 최근 6개월 공시 (제목)"] + _disclosures(conn, code, s6, fold=v43)
+    L += ["", "### 최근 3개월 뉴스 (제목" + (" · 회사 이름이 든 것만, 최대 10개)" if v43 else ")")] + \
+        (_news(conn, code, s3, names=[name], limit=10) if v43 else _news(conn, code, s3))
     hj = _hanjang(conn, code)
     if hj:
         L += ["", "### 이전 조사(한장조사) 요약 — 이미 조사된 내용이니 반복하지 말고, 그 뒤 바뀐 것만 확인해 주세요"] + [f"- {hj[0]}"] + hj[1:]
+    if v43:                    # C1: 주가는 머리말 1절 한 번만
+        return {"name": name, "ind": ind, "ind_label": ind_label, "lines": L}
     L += ["", "### 주가 (숫자를 먼저 보고 가격은 마지막에)",
           f"- 주가: {_n(price)}원" + ((f" ({x['price_tag']})" if x and x.get("price_tag") else
                                     f" ({str(pr_row['as_of'] or pr_row['collected_at'] or '')[:10]} 기준)") if pr_row else "") +
@@ -647,7 +684,7 @@ def follow_up_section(req_no, name, code, today, round_no=1):
 # 구조: 조사(역할 3개) → 대조 → 후속. 템플릿 문구는 사용자 명세(B3) 그대로 쓰고 [ ] 부분만 앱이 채움.
 # 번호가 겹치지 않게 앱 자료 절 이름만 '자료 1·2'로 바꿈(기존 2절·3절 내용 그대로 + A 수정 자료).
 VERSION42 = "조사양식 v4.2"
-VERSIONS = ("v4.2", "v4.1")
+VERSIONS = ("v4.3", "v4.2", "v4.1")
 ROLES = (("num", "숫자검증", "숫자 검증"), ("biz", "사업산업", "사업·산업"), ("mkt", "시장일정", "시장·일정"))
 
 COMMON_HEAD = """───── 공통 머리말 시작 ─────
@@ -775,21 +812,7 @@ COMPARE_TEMPLATE = """───── 대조 프롬프트 시작 ─────
 ───── 대조 프롬프트 끝 ─────"""
 
 
-QUESTION_TEMPLATE = """───── 핵심 질문 만들기 시작 ─────
-# 핵심 질문 만들기 — {name}({code})
-요청 번호: {tab}-{code}-{date}-질문 · 만든 곳: 재무분석 앱 · 같은 글을 3번(같은 AI 3번 또는 다른 AI 3개) 돌린 뒤 '핵심 질문 대조'에 붙일 것
-
-## 입력 자료 (앱이 채움 · 없는 칸은 [미수집])
-- 매출 구성: {seg}
-- 부문별 영업이익: [미수집] → 사업보고서·분기보고서 원문에서 찾되, 못 찾으면 [미확인]
-- 최근 분기 실적(연결, 억원): {qtr}
-- 컨센서스 2년치(증권사 평균 원래 값, 억원):
-{cons}
-- 최근 6개월 공시 제목:
-{disc}
-- 업종 분류: {ind}
-
-## 할 일 (순서대로)
+QUESTION_RULES = """## 할 일 (순서대로)
 1. 아래 나무 중 하나를 고르고, 고른 이유를 한 줄로 적는다.
    - 일반 (제조·서비스): 매출(물량×가격) → 이익률(가격−원가−고정비) → ROE(이익률×회전율×부채)
    - 수수료형 (결제·플랫폼·중개): 매출(거래액×수수료율) → 이익률(수수료율−처리원가) → ROE
@@ -804,7 +827,10 @@ QUESTION_TEMPLATE = """───── 핵심 질문 만들기 시작 ───�
    - 불확실성 높음: 결과를 정할 사건이 아직 일어나지 않았거나 전망이 갈림
      / 낮음: 이미 숫자로 확인됨
    - 평가마다 근거를 한 줄로 적는다.
+   - 고른 나무에 없는 가지(예: 경영권 분쟁, 지배구조)는 표에 [나무 밖]으로 표시하고 질문으로 만들지 않는다.
+     그 대신 '버리는 조건' 후보로 적는다.
 3. 영향과 불확실성이 둘 다 '높음'인 가지만 질문으로 만든다. 최대 3개.
+   같은 원인(예: 같은 가격 정책)에서 나온 질문은 하나로 합친다.
    4개 이상 필요해 보이면 '이해 어려움'으로 적고 멈춘다.
    '높음·높음'이 하나도 없으면 '핵심 질문 없음 — 가격 판단만 남음'으로 적는다.
 4. 질문마다 아래를 붙인다.
@@ -817,6 +843,7 @@ QUESTION_TEMPLATE = """───── 핵심 질문 만들기 시작 ───�
 - 현재 값은 입력 자료에 있는 값을 우선 쓴다.
 - 입력에 없는 값은 출처 종류(원문 공시 / 공식 통계 / 회사 발언 / 언론)와 기준일을 붙인다.
 - 찾지 못하면 [미확인]으로 적는다. 추정값을 현재 값처럼 쓰지 않는다.
+- 입력 자료의 '확정 사건'에서 [끝남]으로 표시된 일은 계획이나 신호로 쓰지 않는다(이미 일어난 사실로만 쓴다).
 
 ## 질문 검사 기준 (하나라도 어기면 다시 만든다)
 - 예/아니오로 답할 수 있다.
@@ -829,8 +856,25 @@ QUESTION_TEMPLATE = """───── 핵심 질문 만들기 시작 ───�
 ## 출력 형식
 | 질문 | 신호 1·2·3 (현재 값 / 맞아 가는 쪽 / 틀려 가는 쪽) | 버리는 조건 | 첫 확인일 |
 그리고 질문마다 '이 질문의 약점'을 한 줄 적는다.
+"""
 
-## 예시 (형식과 수준만 참고. 질문 유형을 따라 하지 말 것)
+QUESTION_TEMPLATE = """───── 핵심 질문 만들기 시작 ─────
+# 핵심 질문 만들기 — {name}({code})
+요청 번호: {tab}-{code}-{date}-질문 · 만든 곳: 재무분석 앱 · 같은 글을 3번(같은 AI 3번 또는 다른 AI 3개) 돌린 뒤 '핵심 질문 대조'에 붙일 것
+
+## 입력 자료 (앱이 채움 · 없는 칸은 [미수집])
+- 매출 구성: {seg}
+- 부문별 영업이익: [미수집] → 사업보고서·분기보고서 원문에서 찾되, 못 찾으면 [미확인]
+- 최근 분기 실적(연결, 억원): {qtr}
+- 컨센서스 2년치(증권사 평균 원래 값, 억원):
+{cons}
+- 최근 6개월 공시 제목:
+{disc}
+- 업종 분류: {ind}
+- 확정 사건(주식 수·회사 범위를 바꾸는 공시, 최근 1년):
+{events}
+
+{rules}## 예시 (형식과 수준만 참고. 질문 유형을 따라 하지 말 것)
 {examples}
 
 리서치 참고자료이며 투자자문이 아님.
@@ -866,6 +910,7 @@ QUESTION_COMPARE = """───── 핵심 질문 대조 시작 ────�
 [답 C]
 
 ## 할 일
+0. 빈 답 칸은 '답 ○ 비어 있음'만 적고 건너뛴다. 답이 1개뿐이면 묶지 말고 '질문 검사 기준' 점검만 한다.
 1. 세 답의 질문을 '뜻'으로 묶는다. 문장이 달라도 같은 원인과 같은 판가름 조건을 물으면 같은 질문이다.
 2. 묶음마다 몇 개의 답에 나왔는지 센다.
    - 2개 이상: '채택 후보'
@@ -923,9 +968,13 @@ def question_inputs(conn, code, P, today, d=None):
     lv = peerrank._levels(ind)
     ind_label = lv[1][1] if len(lv) > 1 else (lv[0][1] if lv else "업종코드 없음")
     seg = _segments(conn, code)
+    if seg_is_type_mix(conn, code):
+        seg += f" — 매출 유형(제품/상품/서비스) 구분이라 질문 재료로 부족: 지역별·제품별 매출 {fs.MISSING} — 원문 II장 지역별·제품별 매출을 찾을 것"
     return {"seg": (fs.MISSING + seg) if seg.startswith("(") else seg, "qtr": q, "cons": "\n".join(cons),
             "disc": "\n".join("  " + x for x in _disclosures(conn, code, (today - dt.timedelta(days=183)).isoformat())),
-            "ind": f"{ind_label} (업종코드 {ind or '–'})"}
+            "ind": f"{ind_label} (업종코드 {ind or '–'})",
+            "events": "\n".join("  " + e for e in ((d or {}).get("x", {}).get("events") if d else fs.confirmed_events(conn, code, today))
+                                ) or "  (최근 1년 확정 사건 없음)"}
 
 
 def question_parts(conn, code, P, name, tab, today, d=None):
@@ -936,7 +985,7 @@ def question_parts(conn, code, P, name, tab, today, d=None):
     exs = "\n\n".join(ex) + (f"\n\n(이 회사를 시험하는 중이라 {', '.join(skipped)}는 뺌)" if skipped else "")
     date = today.isoformat()
     return [{"key": "q", "title": "핵심 질문 만들기",
-             "text": QUESTION_TEMPLATE.format(name=name, code=code, tab=tab, date=date, examples=exs, **x)},
+             "text": QUESTION_TEMPLATE.format(name=name, code=code, tab=tab, date=date, examples=exs, rules=QUESTION_RULES, **x)},
             {"key": "qcmp", "title": "핵심 질문 대조", "text": QUESTION_COMPARE.format(name=name, code=code, tab=tab, date=date)}]
 
 
@@ -1016,3 +1065,196 @@ def build_v42(conn, code, P, tab="P", why="", today=None):
           "balance": h["balance"], "balance_when": h["balance_when"], "has": h["has"], "guide": dart_hybrid.GUIDE,
           "bad": [{"rcept_no": r["rcept_no"], "report_nm": r["report_nm"], "error": r["error"]} for r in h.get("auto_bad") or []]}
     return {"version": VERSION42, "parts": parts, "hybrid_auto": hy}
+
+
+# ================================================================ v4.3 통합 조사 요청(2026-12-09 묶음 3)
+# 역할 3개 + 핵심 질문 → '통합 조사 요청' 1개(같은 글을 AI 3개에) · 결과 대조 + 질문 대조 → '통합 대조' 1개. 붙여 넣기 8번 → 4번.
+# 판정은 통합 대조에서만(N2). v4.2·v4.1은 선택으로 남김.
+VERSION43 = "조사양식 v4.3"
+
+HEAD43 = """───── 머리말 시작 ─────
+## 0. 답 첫 줄에 적을 것
+- 도구 상태: 웹 검색 [가능/불가] · DART 원문 [가능/부분/불가]
+  - '가능' = 아래 접수번호 보고서의 재무제표·주석 표를 직접 읽었음. 목차만 열린 경우, 요약 기사나 집계 사이트만 본 경우는 '불가'.
+  - OpenDART API, KIND 외부 열람, 접수번호가 그대로 붙은 DART 미러는 원문으로 인정(출처 칸에 경로). 숫자를 다시 가공한 집계 사이트는 '커뮤니티'.
+  - '부분'·'불가'면 원문으로 못 본 숫자는 앱 값을 맞다고도 틀리다고도 적지 말 것.
+
+## 1. 기준값 (계산을 일관되게 하려는 값이지, 맞다고 확인된 값이 아님)
+- 주가: {price}원. 답 전체에서 이 값 하나만 쓸 것(이 글의 다른 곳에는 주가를 다시 적지 않음).
+- 주식 수: 보통주 {common}주 · 우선주 {pref}주 · 자사주 {treasury}주 ({shares_asof}){shares_warn}
+  (분기보고서에는 '주식의 총수' 항목이 없을 수 있음 → 'VII. 주주' 각주의 발행주식총수와 주당순이익 주석을 볼 것)
+- 순차입금: A(현금성자산 차감) {nd_a}억 / B(단기금융자산까지 차감) {nd_b}억
+- 신종자본증권: 잔액 {hy_bal}억 · 연 배당 {hy_div}억
+
+## 2. 답 순서 (A~E · 이 순서와 형식을 지킬 것)
+A. 판정 입력값 원문 대조 — 최대 8줄
+   항목 | 앱 값 | 원문 값 | 맞는 쪽 | 접수번호
+   대상(판정 기준에 들어가는 값만): 주식 수(기준일 뒤 분할·소각·자사주 취득 포함) / 1년 내 만기 차입금 /
+   현금성자산 + 단기금융자산 / 최근 12개월 영업현금흐름·설비투자 / 올해 누적 영업이익(남은 분기 필요 이익의 입력).
+   판정 기준 줄 끝 꼬리표가 '[입력값 불일치 …]'인 항목을 먼저. 컨센서스는 증권사 평균이라 대상 아님.
+   원문을 못 읽었으면 원문 값 칸에 '원문 못 읽음'만 적고 다음 줄로.
+B. 핵심 질문 — 아래 '핵심 질문 입력'과 '핵심 질문 규칙'대로
+C. 시장·일정 — 각각 날짜와 출처
+   최근 3개월 증권사 목표가·추정 변경(증권사·날짜·이유·원문 여부) / 수급(외국인·기관·공매도, KRX 확정 여부) /
+   조회공시·사업재편 진행 단계 / 정책·규제 현재 단계(발의/통과/시행일) / 다음 공시·배당·주총 일정
+D. 판정 기준은 참고만 — 이 답에서는 통과·걸림을 적지 말 것(판정은 '통합 대조'에서 한 번만 한다).
+   A절에서 앱 값과 다른 원문 값을 찾았으면 '바뀐 값 → 영향받는 판정 줄 번호'만 한 줄씩.
+E. 사실 장부 + 확인 못함
+   ID | 항목 | 값 | 앱 값 | 기준일 | 기준(연결/별도·재분류 전후) | 출처 종류 | 접수번호·URL | 확신
+   - '앱 값' 칸: 자료 1에 같은 항목이 있으면 그 값, 없으면 '–'(검증표를 따로 만들지 않음 — 이 칸이 검증표).
+   - 자료 1과 같은 값을 다시 옮겨 적지 말 것. 원문으로 다시 확인한 값과 새 사실만, 결론 영향이 큰 순서로 최대 12줄.
+   - 확인 못함 목록은 결론 영향이 큰 순서로.
+
+## 3. 규칙
+- 출처 종류는 원문 공시 / IR / 회사 발언 / 증권사 / 언론 / 커뮤니티 / 앱 / 추론 중 하나. 앱 데이터를 '공시'로 적지 말 것. '추론'에는 확신 '높음'을 붙이지 말 것.
+- 사실과 의견(전망)을 구분. 인수·계약·증설 같은 외부 사건은 발표일과 완료일을 1차 출처로 적고 끝난 일인지 진행 중인지 표시.
+- 고객·제품·지역 비중과 가동률은 분기·사업보고서 원문 수치만(연결/별도 기준 적기). 블로그·커뮤니티 수치는 쓰지 말 것.
+- 기간이 다른 수치(9개월 누적 vs 12개월, 누적 vs 3개월 단독)는 칸마다 기간을 적고 같은 기간으로 맞춘 뒤 비교.
+- 주가·EPS·BPS·주식 수가 같은 시점(분할 전/후) 기준인지 확인하고, 섞여 있으면 A절 첫 줄에 적을 것.
+- 사실 장부 ID는 고정 목록을 쓰고, 목록에 없는 항목만 F90부터.
+  F01 발행주식 / F02 자사주 / F03 유통주식 / F04 시가총액 / F05 누적 매출 / F06 누적 영업이익 / F07 누적 지배순이익
+  / F08 현금성자산 / F09 단기금융자산 / F10 차입금(리스 제외) / F11 리스부채 / F12 1년 내 만기 / F13 최근 12개월 영업현금흐름 / F14 최근 12개월 잉여현금
+- 확신은 높음/중간/낮음 세 단계만. 후속 프롬프트는 쓰지 말 것(통합 대조에서 만든다).
+- 리서치 참고자료이며 투자자문이 아님.
+───── 머리말 끝 ─────"""
+
+FOLLOW43 = """───── 후속 템플릿 시작 ─────
+요청 번호: {tab}-{code}-{date}-[차수]
+대상: {name}({code}) · 기준일 {date} · 볼 절: [A 입력값 / B 핵심 질문 / C 시장·일정]
+다시 확인할 장부 줄 (답하기 전에 원문으로 확인할 것):
+- [ID] [항목: 값 (출처)]
+질문: [하나]
+판정 기준: [ ]이면 검토 계속, [ ]이면 제외 쪽
+답 형식: ① 장부 재확인 결과 ② 질문의 답(계산식 포함) ③ 장부에 더하거나 고칠 줄(장부 형식)
+───── 후속 템플릿 끝 ─────"""
+
+COMPARE43 = """───── 통합 대조 시작 ─────
+# 통합 대조 — {name}({code}) · 기준일 {date}
+요청 번호: {tab}-{code}-{date}-대조 · {ver}
+아래에 같은 '통합 조사 요청'에 대한 답을 1~3개 붙입니다. 새 조사보다 대조가 목적입니다.
+빈 답 칸은 '답 ○ 비어 있음'만 적고 건너뛸 것.
+
+## 답 순서
+0) 답 상태: 답마다 도구 상태(웹·DART 원문)와 A절 원문 대조를 실제로 했는지 한 줄씩.
+1) 충돌 목록: 항목 | 답별 값 | 앱 값 | 원인(기준 시점·정의·재분류·오류) | 맞는 쪽 | 확신
+   - 판정이 안 되면 '원문 확인 필요'와 확인할 문서.
+   - 오류도 여기에: 출처 없는 단정, 앱 데이터를 공시로 적은 곳, 원문 확인 없이 앱 값을 맞다/틀리다 한 곳, 판정 기준을 바꾼 곳.
+2) 핵심 질문 묶기
+   - 답이 2개 이상: 질문을 '뜻'으로 묶는다(문장이 달라도 같은 원인·같은 판가름 조건이면 같은 질문). 2개 이상 답에 나오면 '채택 후보', 1개면 '후보'.
+   - 답이 1개: 묶지 말고 '질문 검사 기준'(예/아니오 · 2년 안 · 공시·공식 통계로 확인 · 이미 결론 나지 않음 · 홍보 문구 아님) 점검만.
+   - 고른 나무가 답마다 다르면 맨 위에 적는다. [나무 밖] 가지는 질문이 아니라 '버리는 조건 후보'로 옮긴다.
+   - 같은 원인에서 나온 질문은 하나로. 확정 사건에서 [끝남]인 일을 계획·신호로 쓴 질문은 고친다.
+   - 표: 구분(채택 후보/후보) | 질문 | 나온 답 | 신호 3개(현재 값이 답마다 다르면 둘 다 적고 [불일치]) | 버리는 조건 | 첫 확인일
+3) 판정 기준 적용표 — 판정은 여기서 한 번만: 기준 | 값 | 결과 | 근거(답 번호·장부 ID)
+   - 값은 A절에서 원문으로 고친 값이 있으면 그 값, 없으면 앱 값.
+   - 판정 줄 꼬리표가 '보류 — 입력값 불일치'이거나, 그 줄의 입력값을 어느 답도 원문으로 확인하지 못했고 앱 점검도 없으면 '보류'.
+   - 기준을 바꾸지 말 것. 기준이 부적절하다고 보면 원래 결과를 먼저 적고 의견은 따로.
+4) 결론: 검토 계속 / 보류-일정 대기(재검토 날짜) / 보류-정보 부족 / 제외 중 하나와 이유 3줄.
+   채택 후보 질문의 첫 확인일을 재검토 날짜 후보로 쓴다.
+5) 후속 질문 최대 3개
+   - 충돌 목록과 '확인 못함' 중 결론을 바꿀 가능성이 큰 것만 · 이미 어느 답에서 확인된 질문은 금지
+   - 질문마다 볼 절(A/B/C)·판정 기준·다시 확인할 장부 ID를 적을 것
+   - 결론을 바꿀 질문이 없으면 '추가 조사 불필요 — 이유'만
+   - 코드 상자에 하나씩, 아래 후속 템플릿 형식으로
+검색이 가능하면 충돌을 해소하는 데만 쓰고, 그렇게 했다고 표시할 것.
+세 답이 모두 같아도 정답이라는 보장은 없음(같은 방향으로 함께 틀릴 수 있음) — 최종 판단은 사용자가 한다.
+
+[후속 템플릿]
+{follow}
+
+[판정 기준]
+{criteria}
+
+[답변 1]
+
+[답변 2]
+
+[답변 3]
+───── 통합 대조 끝 ─────"""
+
+
+def _head_values(s, h, nd):
+    """머리말 1절 값(v4.2·v4.3 같은 값)"""
+    from . import factsheet as fs
+    n = lambda v: fs.MISSING if v is None else f"{v:,.0f}"
+    return dict(
+        price=(f"{s['price_asof']} {s.get('price_kind') or '종가'} {s['price']:,.0f}" if s["price"] is not None else fs.MISSING),
+        common=n(s["common"]), pref=n(s["pref"] or 0 if s["common"] else None),
+        treasury=(f"{(s['treasury_common'] or 0) + (s['treasury_pref'] or 0):,.0f}(보통 {s['treasury_common'] or 0:,.0f} · 우선 {s['treasury_pref'] or 0:,.0f})"
+                  if s["common"] else fs.MISSING),
+        shares_asof=(f"{s['label']} · DART 주식의 총수 현황" if s["common"] else "주식 수 자료 없음"),
+        shares_warn=("".join(
+            ([f"\n  [경고] 기준일 뒤 주식 수가 바뀜(공시 원문으로 계산): " + " → ".join(s["adj"]["steps"])
+              + f" → 유통 {s['float_all_fix']:,.0f}주. 판정 기준·조정 적정가는 이 값으로 계산함"] if s.get("adj") and s["adj"]["steps"] else [])
+            + [f"\n  [경고] {w}" for w in ((s.get("adj") or {}).get("pending", []) + (s.get("adj") or {}).get("unknown", []))]
+            + ([f"\n  {s['price_warn']}"] if s.get("price_warn") else []))),
+        nd_a=n(nd["A"] if nd else None), nd_b=n(nd["B"] if nd else None),
+        hy_bal=((n(h["balance"]) if h["balance"] is not None else
+                 f"{fs.MISSING}(재무상태표) · 수동 입력 합 {sum(r['balance_eok'] or 0 for r in h['manual']):,.0f}" if h["manual"] else fs.MISSING)
+                if h["has"] else "0(앱 자료에 없음)"),
+        hy_div=((f"{h['annual']:,.1f}" if h["annual"] is not None else fs.MANUAL) if h["has"] else "0"))
+
+
+def short_why(why):
+    """자료 2(C1): 화면 글의 첫 문장(분류·조건)만 — 가격·적정가·지표 숫자는 자료 1과 머리말에 있음"""
+    why = " ".join(str(why or "").split())
+    if not why:
+        return ""
+    m = re.match(r"(.+?[.。])(\s|$)", why)
+    first = (m.group(1) if m else why)[:300]
+    return first + (" (화면 글의 가격·적정가·지표 숫자는 생략 — 같은 값이 자료 1과 머리말에 있음)" if len(first) < len(why) else "")
+
+
+def build_v43(conn, code, P, tab="P", why="", today=None):
+    """반환: dict(version, parts=[통합 조사 요청, 통합 대조]) — 같은 요청문을 AI 3개에, 답을 통합 대조 1개에"""
+    from . import factsheet as fs
+    today = today or dt.date.today()
+    tab = tab if tab in TABS else "P"
+    d = v42_data(conn, code, P, today)
+    x = d["x"]
+    s, h, nd = d["shares"], d["hybrid"], d["nd"]
+    x43 = dict(x, shares=fs.shares_lines(s, short=True), fair=fs.fair_lines(d["criteria"], s, h, short=True))
+    k = _known(conn, code, P, today, x43, v43=True)
+    name = k["name"]
+    head = HEAD43.format(**_head_values(s, h, nd))
+    crit = _criteria_block(d["criteria"])
+    qi = question_inputs(conn, code, P, today, d)
+    ex = [t for skip, t in QUESTION_EXAMPLES if skip != code]
+    skipped = [t.splitlines()[0] for skip, t in QUESTION_EXAMPLES if skip == code]
+    exs = "\n\n".join(ex) + (f"\n\n(이 회사를 시험하는 중이라 {', '.join(skipped)}는 뺌)" if skipped else "")
+    sw = short_why(why)
+    date = today.isoformat()
+    qblock = ["───── 핵심 질문 입력 (B절용 · 앱이 채움 · 없는 칸은 [미수집]) ─────",
+              f"- 매출 구성: {qi['seg']}",
+              "- 부문별 영업이익: [미수집] → 사업보고서·분기보고서 원문에서 찾되, 못 찾으면 [미확인]",
+              f"- 최근 분기 실적(연결, 억원): {qi['qtr']}",
+              "- 컨센서스·공시 제목·확정 사건·업종: 자료 1에 있음(같은 값을 다시 적지 않음)",
+              "", "───── 핵심 질문 규칙 (B절) ─────",
+              QUESTION_RULES.replace("## 할 일 (순서대로)", "### B절 할 일 (순서대로)").replace("## 숫자 규칙", "### 숫자 규칙")
+              .replace("## 질문 검사 기준", "### 질문 검사 기준").replace("## 출력 형식", "### B절 출력 형식").rstrip(),
+              "", "### 예시 (형식과 수준만 참고. 질문 유형을 따라 하지 말 것)", exs]
+    L = [f"# 매수 판단 통합 조사 요청 — {name}({code})", "",
+         f"요청 번호: {tab}-{code}-{date}-통합 · {VERSION43} · 만든 곳: 재무분석 앱 화면 {TABS[tab]}",
+         "(같은 글을 AI 3개 — 또는 같은 AI의 새 대화 3번 — 에 각각 붙여 넣고, 답을 '통합 대조'에 붙입니다)", "",
+         head, "",
+         "## 자료 1. 앱이 이미 아는 사실 (다시 찾지 않아도 됨 · 원문과 다르면 장부의 '앱 값' 칸과 함께 적을 것)"] + k["lines"] + [
+         "", "## 자료 2. 이 회사가 뽑힌 이유", f"- 화면 {TABS[tab]}: {sw or '(화면에서 이유를 받지 못함)'}", ""] + qblock + [
+         "", crit.replace("## 판정 기준 (앱 제공 · 바꾸지 말 것)", "## 판정 기준 (앱 제공 · 바꾸지 말 것 · 이 답에서는 참고만 — 판정은 통합 대조에서)"), "",
+         "(이 글은 재무분석 앱이 만든 조사 요청입니다 · 숫자 기준일은 각 줄에 적힘 · 리서치 참고자료이며 투자자문이 아님)"]
+    follow = FOLLOW43.format(tab=tab, code=code, date=date, name=name)
+    parts = [{"key": "req", "title": "① 통합 조사 요청", "text": "\n".join(L)},
+             {"key": "cmp43", "title": "② 통합 대조",
+              "text": COMPARE43.format(name=name, code=code, date=date, tab=tab, ver=VERSION43, follow=follow, criteria=crit)}]
+    r = build_v42_hybrid(h)
+    return {"version": VERSION43, "parts": parts, "hybrid_auto": r}
+
+
+def build_v42_hybrid(h):
+    """요청문 창의 신종자본증권 자동 표(v4.2·v4.3 같음)"""
+    from .collectors import dart_hybrid
+    a = h.get("auto") or {}
+    return {"rows": [{k: r.get(k) for k in ("round", "pay_date", "face_won", "coupon", "annual_eok", "stepup", "call_date", "call_basis",
+                                            "maturity", "status", "why", "rcept_no", "missing", "stepped")} for r in a.get("rows") or []],
+            "note": a.get("note"), "annual_note": a.get("annual_note"), "annual": h["annual"], "annual_src": h["annual_src"],
+            "balance": h["balance"], "balance_when": h["balance_when"], "has": h["has"], "guide": dart_hybrid.GUIDE,
+            "bad": [{"rcept_no": r["rcept_no"], "report_nm": r["report_nm"], "error": r["error"]} for r in h.get("auto_bad") or []]}

@@ -281,14 +281,14 @@ class H(BaseHTTPRequestHandler):
                 # J·P·Q·U탭 [조사 프롬프트]: 매수 판단 조사 요청 글(읽기만, 2026-11-27)
                 from . import research
                 code = (q.get("code") or [""])[0].strip().upper()
-                ver = (q.get("ver") or ["v4.2"])[0]          # 2026-12-07: v4.2 기본, v4.1은 선택으로 남김
+                ver = (q.get("ver") or ["v4.3"])[0]          # 2026-12-09: v4.3(통합 요청) 기본, v4.2·v4.1은 선택으로 남김
                 args = (conn, code, config.periods(by), (q.get("tab") or ["P"])[0], (q.get("why") or [""])[0])
                 try:
                     if ver == "v4.1":
                         text = research.build(*args)
                         return self._send(200, json.dumps({"version": research.VERSION, "parts": [{"key": "all", "title": "조사 요청(v4.1)", "text": text}],
                                                            "text": text, "chars": len(text)}, ensure_ascii=False), "application/json")
-                    r = research.build_v42(*args)
+                    r = research.build_v42(*args) if ver == "v4.2" else research.build_v43(*args)
                 except ValueError as e:
                     return self._send(200, json.dumps({"error": str(e)}, ensure_ascii=False), "application/json")
                 r["hybrid"] = db.hybrid_list(conn, code)

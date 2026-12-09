@@ -744,7 +744,7 @@ code{background:var(--surface-2);padding:1px 5px;border-radius:4px;font-size:12.
   <div style="display:flex;justify-content:space-between;align-items:center;gap:8px"><b id="rp-title">매수 판단 조사 프롬프트</b><span class="muted" id="rp-chars"></span></div>
   <div class="muted" style="font-size:12px">웹 검색이 되는 AI의 <b>새 대화</b>에 붙여 넣으세요. 한장조사(Claude 쪽) 프로젝트에는 붙여 넣지 마세요 — 그쪽 지침과 섞이지 않게. 앱은 이 글을 만들기만 하고 아무것도 바꾸지 않습니다.</div>
   <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><label class="muted" style="font-size:12px">양식
-    <select id="rp-ver" title="v4.2: 역할 3개 조사 → 대조 → 후속(기본) · v4.1: 예전 한 장짜리 요청문"><option value="v4.2">v4.2 (기본)</option><option value="v4.1">v4.1</option></select></label>
+    <select id="rp-ver" title="v4.3: 통합 조사 요청 1개(AI 3개에) → 통합 대조 1개(기본) · v4.2: 역할 3개 + 핵심 질문 따로 · v4.1: 예전 한 장짜리 요청문"><option value="v4.3">v4.3 (기본)</option><option value="v4.2">v4.2</option><option value="v4.1">v4.1</option></select></label>
     <div id="rp-parts"></div></div>
   <div class="muted" id="rp-hint" style="font-size:12px"></div>
   <textarea id="rp-text" readonly></textarea>
@@ -1580,11 +1580,11 @@ let RP = null;   // {tab, code, why, name, ver, parts, cur}
 function rpOpen(title, text){ $('#rp-title').textContent = title; RP = null; $('#rp-parts').innerHTML = ''; $('#rp-hint').textContent = ''; $('#rp-hy').style.display = 'none'; $('#rp-hya').style.display = 'none';
   $('#rp-text').value = text; $('#rp-chars').textContent = text ? `${text.length.toLocaleString('ko-KR')}자` : ''; $('#rp-msg').textContent = ''; $('#rp-modal').classList.add('on'); }
 const RP_HINT = {num:'① 숫자 검증 · ② 사업·산업 · ③ 시장·일정 — 세 글을 각각 다른 AI(또는 새 대화)에 붙여 넣으세요.', biz:'① 숫자 검증 · ② 사업·산업 · ③ 시장·일정 — 세 글을 각각 다른 AI(또는 새 대화)에 붙여 넣으세요.', mkt:'① 숫자 검증 · ② 사업·산업 · ③ 시장·일정 — 세 글을 각각 다른 AI(또는 새 대화)에 붙여 넣으세요.',
-  cmp:'세 답을 받은 뒤: 이 글 끝의 [답변 1]~[답변 3] 아래에 답을 붙여 새 대화에 넣으세요.', fol:'대조 답이 만든 후속 질문의 형식입니다(빈칸은 대조 단계에서 채움).', q:'같은 글을 3번(같은 AI의 새 대화 3번 또는 다른 AI 3개) 돌리세요. 답 3개를 "핵심 질문 대조"에 붙입니다.', qcmp:'[답 A]~[답 C] 아래에 핵심 질문 답 3개를 붙여 새 대화에 넣으세요. 2번 이상 나온 질문이 채택 후보 — 최종 승인은 직접 하세요.', all:'v4.1 한 장짜리 요청문입니다.'};
+  cmp:'세 답을 받은 뒤: 이 글 끝의 [답변 1]~[답변 3] 아래에 답을 붙여 새 대화에 넣으세요.', fol:'대조 답이 만든 후속 질문의 형식입니다(빈칸은 대조 단계에서 채움).', q:'같은 글을 3번(같은 AI의 새 대화 3번 또는 다른 AI 3개) 돌리세요. 답 3개를 "핵심 질문 대조"에 붙입니다.', qcmp:'[답 A]~[답 C] 아래에 핵심 질문 답 3개를 붙여 새 대화에 넣으세요. 2번 이상 나온 질문이 채택 후보 — 최종 승인은 직접 하세요.', req:'같은 글을 AI 3개(또는 같은 AI의 새 대화 3번)에 각각 붙여 넣으세요. 답은 판정을 하지 않습니다 — 답을 모아 ② 통합 대조에 붙입니다.', cmp43:'[답변 1]~[답변 3] 아래에 통합 조사 답을 붙여 새 대화에 넣으세요(답이 1~2개여도 됨 · 빈 칸은 건너뜀). 판정·결론·후속 질문이 여기서 나옵니다.', all:'v4.1 한 장짜리 요청문입니다.'};
 function rpShow(i){ if (!RP) return; RP.cur = i; const p = RP.parts[i];
   $('#rp-parts').querySelectorAll('button').forEach((b, j) => b.classList.toggle('on', j === i));
   $('#rp-text').value = p.text; $('#rp-chars').textContent = `${p.text.length.toLocaleString('ko-KR')}자`; $('#rp-hint').textContent = RP_HINT[p.key] || ''; $('#rp-msg').textContent = ''; }
-function rpHyAuto(a){ const box = $('#rp-hya'); if (!RP || RP.ver !== 'v4.2' || !a || !a.has){ box.style.display = 'none'; return; } box.style.display = '';
+function rpHyAuto(a){ const box = $('#rp-hya'); if (!RP || RP.ver === 'v4.1' || !a || !a.has){ box.style.display = 'none'; return; } box.style.display = '';
   const n = (v, d=0) => v == null ? '–' : Number(v).toLocaleString('ko-KR', {minimumFractionDigits:d, maximumFractionDigits:d});
   const rows = a.rows || []; $('#rp-hya-n').textContent = rows.length ? `(공시 ${rows.length}건)` : '(발행 공시 없음 — [갱신]하면 받음)';
   const link = rc => `<a href="https://dart.fss.or.kr/dsaf001/main.do?rcpNo=${esc(rc)}" target="_blank" rel="noopener">${esc(rc)}</a>`;
@@ -1597,7 +1597,7 @@ function rpHyAuto(a){ const box = $('#rp-hya'); if (!RP || RP.ver !== 'v4.2' || 
   h += `<div><b>요청문에 쓰는 연 배당: ${a.annual == null ? '[미수집]' : n(a.annual, 1) + '억원'}</b> · 근거 ${esc(a.annual_src || '[미수집]')}</div>`;
   (a.bad || []).forEach(b => { h += `<div class="muted">읽지 못한 공시: ${esc(b.report_nm || '')} ${link(b.rcept_no)} — ${esc(b.error || '')}</div>`; });
   $('#rp-hya-body').innerHTML = h; $('#rp-hyg-l').innerHTML = (a.guide || []).map(g => `<li>${esc(g)}</li>`).join(''); }
-function rpHyRender(rows){ if (!RP) return; const ok = RP.ver === 'v4.2'; $('#rp-hy').style.display = ok ? '' : 'none'; if (!ok) return;
+function rpHyRender(rows){ if (!RP) return; const ok = RP.ver !== 'v4.1'; $('#rp-hy').style.display = ok ? '' : 'none'; if (!ok) return;
   rows = rows || []; $('#rp-hy-n').textContent = rows.length ? `(${rows.length}건)` : '(없음)';
   const F = [['issue_date','발행일','2025-03-14'],['balance_eok','잔액(억원)','2000'],['coupon_pct','표면금리(%)','7.603'],['stepup_date','스텝업 시점','2030-03-14'],['call_date','콜 날짜','2028-03-14'],['rcept_no','출처 접수번호','14자리'],['memo','메모','']];
   const inp = (r, f) => `<input data-f="${f[0]}" value="${esc(r && r[f[0]] != null ? String(r[f[0]]) : '')}" placeholder="${esc(f[2])}">`;
@@ -1634,7 +1634,7 @@ document.addEventListener('click', async e => { const b = e.target.closest('.rp-
   rpOpen('불러오는 중…', '');
   const a = b.closest('tr') && b.closest('tr').querySelector('a');
   RP = {tab: b.dataset.tab, code: b.dataset.code, why: b.dataset.why, name: a ? a.textContent : b.dataset.code, cur: 0, parts: []};
-  rpLoad($('#rp-ver').value || 'v4.2'); });
+  rpLoad($('#rp-ver').value || 'v4.3'); });
 
 // ---- B탭 전수 점검 (analyzer/audit.py, 2026-11-28) ----
 let AUD = null;

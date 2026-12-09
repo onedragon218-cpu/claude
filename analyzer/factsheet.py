@@ -139,14 +139,16 @@ def explain_change(s):
     return {"ok": abs(x - cur) < 1, "text": txt, "left": cur - x}
 
 
-def shares_lines(s):
+def shares_lines(s, short=False):
+    """short=True(v4.3 C1): 주가를 다시 적지 않음(머리말 1절 주가 하나만)"""
     if not s["common"]:
         return [f"- 주식 수: {MISSING} (DART 주식의 총수 현황을 받지 못함 — 시가총액은 역산 주식수로 계산돼 틀릴 수 있음)"]
     L = ["| 구분 | 보통주 | 우선주 | 기준 |", "|---|---|---|---|",
          f"| 발행주식 | {_n(s['common'])} | {_n(s['pref'] or 0)} | {s['label']} · DART 주식의 총수 현황(접수번호 {s['rcept_no'] or '–'}) |",
          f"| 자사주 | {_n(s['treasury_common'] or 0)} | {_n(s['treasury_pref'] or 0)} | 같은 보고서 |",
          f"| 유통(발행 − 자사주) | {_n(s['float_common'])} | {_n((s['pref'] or 0) - (s['treasury_pref'] or 0))} | 계산 |"]
-    L.append(f"- **시가총액 기준**: 보통주 주가 {_n(s['price'])}원({s['price_asof'] or '–'} {s.get('price_kind') or '종가'}) × 보통주 **발행**주식 {_n(s['common'])}주"
+    px_txt = "머리말 1절 주가" if short else f"보통주 주가 {_n(s['price'])}원({s['price_asof'] or '–'} {s.get('price_kind') or '종가'})"
+    L.append(f"- **시가총액 기준**: {px_txt} × 보통주 **발행**주식 {_n(s['common'])}주"
              f"(자사주 포함·우선주 제외, 거래소 기준) = {_n(s['mcap_issued'])}억원 · 앱 저장값 {_n(s['mcap_app'])}억원"
              + (f" · 유통 보통주 기준이면 {_n(s['mcap_float'])}억원" if s['treasury_common'] else ""))
     if s["pref"]:
@@ -729,14 +731,14 @@ def criteria(c, s=None, h=None, t=None):
     return {"lines": [l1, l2, l3, l4, l5], "fair": rows, "need_q": need, "liq": r, "checks": ic, "nonop": no}
 
 
-def fair_lines(cr, s, h):
+def fair_lines(cr, s, h, short=False):
     if not cr["fair"]:
         return []
     shf = s.get("float_all_fix")
     L = [f"- 조정 적정가 = (컨센서스 순이익 − 신종자본증권 연 배당 {_n(h['annual'], 1) if h['has'] else '0'}억) ÷ 주식 수 "
          + (f"{_n(shf)}주(기준일 뒤 분할·소각 반영 — 계산값 · 앱 표 값 {_n(s['float_all'])}주)" if shf else f"{_n(s['float_all'])}주")
          + " × 10 × 앱 보정계수"
-         f" · 현재가 {_n(s['price'])}원({s['price_asof'] or '–'} {s.get('price_kind') or '종가'})"]
+         + ("" if short else f" · 현재가 {_n(s['price'])}원({s['price_asof'] or '–'} {s.get('price_kind') or '종가'})")]
     L += [f"  - {r['txt']}" for r in cr["fair"]]
     L.append("  - 참고: ROE(%) × BPS ÷ 10은 ROE가 기말 자본 기준일 때만 EPS × 10과 같음(앱 ROE는 평균 자본 기준이라 '≈'). "
              "컨센서스 순이익은 WiseReport 값(지배주주 기준으로 보임 — 다르면 알려 줄 것)")

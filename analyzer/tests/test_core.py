@@ -1216,6 +1216,40 @@ class T(unittest.TestCase):
         self.assertNotIn("KIS 편입 뒤에도", q2); self.assertIn("이 회사를 시험하는 중이라", q2); self.assertIn("메디톡스", q2)
         conn.close()
 
+    def test_v43_unified_request(self):
+        """v4.3(2026-12-09 묶음 3): 통합 조사 요청 1개(A~E · 판정은 참고만) + 통합 대조 1개(답 1~3개 · 판정은 여기서만) ·
+        주가는 머리말 한 번만 · 자료 2는 첫 문장만 · 정정 공시 한 줄 · 뉴스는 회사 이름이 든 것만 · 핵심 질문 규칙 N7"""
+        import shutil, datetime as _d
+        from analyzer import pipeline, research
+        tmp = tempfile.mkdtemp(); path = os.path.join(tmp, "k.db"); shutil.copy(os.path.join(config.DATA_DIR, "analyzer.db"), path)
+        conn, code = _make_fakekolon(path)
+        P = config.periods(2026); pipeline.compute(conn, code, P)
+        nm = conn.execute("SELECT name FROM companies WHERE stock_code=?", (code,)).fetchone()[0]
+        for i, (d, t) in enumerate((("20260928", "[기재정정]사업보고서 (2024.12)"), ("20260930", "[기재정정]분기보고서 (2025.03)"),
+                                     ("20261001", "주요사항보고서(자기주식취득결정)"))):
+            conn.execute("INSERT INTO disclosures (stock_code, rcept_no, rcept_dt, report_nm) VALUES (?,?,?,?)", (code, f"2026{i:010d}", d, t))
+        for i, t in enumerate((f"{nm}, 3분기 실적 발표", "치위생과 학생 견학", f"[특징주] {nm[:2]} {nm[2:]} 급등")):
+            conn.execute("INSERT INTO news (stock_code, published, title, press, link) VALUES (?,?,?,?,?)", (code, "2026-12-01", t, "언론", f"http://x/{i}"))
+        conn.commit()
+        r = research.build_v43(conn, code, P, "P", "분류: 1차 분류. 현재가 7,500원. 적정가 1차 2028E 9,000원(+20%).", today=_d.date(2026, 12, 9))
+        self.assertEqual([p["key"] for p in r["parts"]], ["req", "cmp43"]); self.assertEqual(r["version"], research.VERSION43)
+        q, c = r["parts"][0]["text"], r["parts"][1]["text"]
+        for h in ("A. 판정 입력값 원문 대조", "B. 핵심 질문", "C. 시장·일정", "D. 판정 기준은 참고만", "E. 사실 장부", "| 앱 값 |", "[나무 밖]", "[끝남]"):
+            self.assertIn(h, q)
+        self.assertNotIn("### 주가 (숫자를 먼저", q); self.assertNotIn("7,500원", q); self.assertIn("분류: 1차 분류.", q)
+        self.assertIn("정정 공시 2건(한 줄로 묶음): 사업보고서 (2024.12), 분기보고서 (2025.03)", q)
+        self.assertIn("3분기 실적 발표", q); self.assertIn("급등", q); self.assertNotIn("치위생과", q)
+        self.assertIn("근거는 판정 기준 5번째 줄", q); self.assertIn("머리말 1절 주가 ×", q)
+        self.assertEqual(q.count("이 값 하나만 쓸 것"), 1)
+        for h in ("답 ○ 비어 있음", "답이 1개", "채택 후보", "판정은 여기서 한 번만", "[답변 3]", "후속 템플릿 시작", "볼 절"):
+            self.assertIn(h, c)
+        self.assertEqual(c.count("후속 템플릿 시작"), 1)
+        self.assertIn("v4.3", research.VERSIONS); self.assertIn("v4.2", research.VERSIONS)
+        v42 = research.build_v42(conn, code, P, "P", "", today=_d.date(2026, 12, 9))
+        self.assertIn("### 주가 (숫자를 먼저", v42["parts"][0]["text"])          # v4.2는 그대로
+        self.assertIn("확정 사건(주식 수·회사 범위", v42["parts"][-2]["text"]); self.assertIn("답 ○ 비어 있음", v42["parts"][-1]["text"])
+        conn.close()
+
     def test_debt_cur_rules_and_input_checks(self):
         """E1(2026-12-09 덴티움): 유동부채 아래 이름이 그냥 '차입금'인 줄을 계정 ID·위치로 셈 · 비유동 '차입금'은 안 셈 ·
         표준코드 없는 회사는 위치로 · 이름 규칙(단기·유동)은 구역을 못 찾을 때만 · N1 입력값 점검 꼬리표"""
