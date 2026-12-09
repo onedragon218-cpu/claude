@@ -85,7 +85,7 @@ ABS_KEYS = {"acc_hybrid_paid", "acc_hybrid_dist", "acc_capex_ppe", "acc_capex_in
 CF_KEYS = {"acc_hybrid_paid", "acc_hybrid_dist", "acc_ocf", "acc_capex_ppe", "acc_capex_int", "acc_int_paid", "acc_int_paid_fin", "acc_cfi", "acc_cff", "acc_fx",
            "acc_dep", "acc_amort", "acc_rou_dep", "acc_da_total"}
 FLOW = {"acc_revenue", "acc_op", "acc_ni", "acc_ni_owner", "acc_ni_nci", "acc_eps_basic", "acc_pretax", "acc_tax"} | CF_KEYS
-PARSER_VERSION = 9   # 9: 신종자본증권·1년 내 만기 차입금·단기금융자산(2026-12-07 v4.2) / 계정을 늘리면 올린다(5: 지배·비지배 순이익 귀속 줄, 6: 차입부채 줄, 7: 중단영업으로 나눠 실은 귀속 줄, 8: 귀속 줄 허용 오차 — 2026-11-29) → 저장해 둔 원본 응답을 네트워크 없이 다시 해석
+PARSER_VERSION = 10  # 10: 1년 내 만기 차입금을 계정 ID·유동부채 위치로도 셈(2026-12-09 덴티움) / 9: 신종자본증권·1년 내 만기 차입금·단기금융자산(2026-12-07 v4.2) / 계정을 늘리면 올린다(5: 지배·비지배 순이익 귀속 줄, 6: 차입부채 줄, 7: 중단영업으로 나눠 실은 귀속 줄, 8: 귀속 줄 허용 오차 — 2026-11-29) → 저장해 둔 원본 응답을 네트워크 없이 다시 해석
 
 
 def _num(s):
@@ -237,7 +237,57 @@ def _find(lst, key, col):
     return None
 
 
+# 1년 내 만기 차입금(2026-12-09 덴티움 E1): 유동부채 아래 줄 이름이 그냥 '차입금'인 회사(계정 ID CurrentBorrowings…)를 0으로 셌음.
+# 이제 ① 계정 ID ② 재무상태표에서 '유동부채'와 '비유동부채(또는 부채총계)' 사이에 있는 차입금·사채 줄 ③ 이름이 '단기·유동'으로 시작하는 줄
+# 중 하나라도 맞으면 셈(②를 찾으면 ③은 쓰지 않음). 리스부채는 뺌(분모도 리스 제외 차입금·사채).
+CUR_DEBT_IDS = {"ifrs-full_CurrentBorrowingsAndCurrentPortionOfNoncurrentBorrowings", "ifrs-full_ShorttermBorrowings",
+                "ifrs-full_CurrentPortionOfLongtermBorrowings", "ifrs-full_CurrentPortionOfNoncurrentBorrowings",
+                "ifrs-full_CurrentBondsIssued", "ifrs-full_CurrentPortionOfBondsIssued"}
+_CUR_START_ID, _CUR_START_NM = "ifrs-full_CurrentLiabilities", {"유동부채", "유동부채합계"}
+_CUR_END_ID = {"ifrs-full_NoncurrentLiabilities", "ifrs-full_Liabilities", "ifrs-full_Equity", "ifrs-full_EquityAndLiabilities"}
+_CUR_END_NM = {"비유동부채", "비유동부채합계", "부채총계", "자본총계", "부채와자본총계", "자본"}
+_DEBT_NM = re.compile(r"(차입금|차입부채|사채|유동성장기부채)")
+
+
+def debt_cur_rules(lst, col):
+    """1년 내 만기 차입금을 세 규칙으로 따로 셈. 반환: dict(id, pos, name, used, section) — 원 단위, 규칙이 쓸 수 없으면 None"""
+    ids = pos = nm_ = used = 0.0
+    hit_id = hit_nm = hit_used = False
+    sec, found = None, False
+    for it in lst:
+        if it.get("sj_div") != "BS":
+            continue
+        aid, nm = _norm_id(it.get("account_id")), re.sub(r"\s", "", it.get("account_nm", ""))
+        if aid == _CUR_START_ID or nm in _CUR_START_NM:
+            sec, found = "cur", True
+            continue
+        if aid in _CUR_END_ID or nm in _CUR_END_NM:
+            sec = None
+            continue
+        v = _num(it.get(col))
+        if v is None or SUM_EXCLUDE.search(nm) or "리스" in nm:
+            continue
+        a = aid in CUR_DEBT_IDS
+        b = sec == "cur" and bool(_DEBT_NM.search(nm))
+        c = bool(SUM["acc_debt_cur"].search(nm)) and bool(SUM_REQUIRE["acc_debt_cur"].search(nm))
+        if a:
+            ids += v; hit_id = True
+        if b:
+            pos += v
+        if c:
+            nm_ += v; hit_nm = True
+        if a or b or (c and not found):
+            used += v; hit_used = True
+    has_bs = any(it.get("sj_div") == "BS" and _num(it.get(col)) is not None for it in lst)
+    if not has_bs:
+        return {"id": None, "pos": None, "name": None, "used": None, "section": False}
+    return {"id": ids if hit_id else None, "pos": pos if found else None, "name": nm_ if hit_nm else 0.0,
+            "used": used if (hit_used or has_bs) else None, "section": found}
+
+
 def _sum(lst, key, col):
+    if key == "acc_debt_cur":
+        return debt_cur_rules(lst, col)["used"]
     rx, tot, hit = SUM[key], 0.0, False
     for it in lst:
         if it.get("sj_div") != "BS":

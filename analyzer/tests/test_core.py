@@ -1216,6 +1216,40 @@ class T(unittest.TestCase):
         self.assertNotIn("KIS 편입 뒤에도", q2); self.assertIn("이 회사를 시험하는 중이라", q2); self.assertIn("메디톡스", q2)
         conn.close()
 
+    def test_debt_cur_rules_and_input_checks(self):
+        """E1(2026-12-09 덴티움): 유동부채 아래 이름이 그냥 '차입금'인 줄을 계정 ID·위치로 셈 · 비유동 '차입금'은 안 셈 ·
+        표준코드 없는 회사는 위치로 · 이름 규칙(단기·유동)은 구역을 못 찾을 때만 · N1 입력값 점검 꼬리표"""
+        from analyzer.collectors import dart as D
+        def it(aid, nm, v):
+            return {"sj_div": "BS", "account_id": aid, "account_nm": nm, "thstrm_amount": str(v)}
+        den = [it("ifrs-full_Assets", "자산총계", 9459), it("ifrs-full_CurrentLiabilities", "유동 부채", 3148),
+               it("ifrs-full_CurrentBorrowingsAndCurrentPortionOfNoncurrentBorrowings", "차입금", 2393),
+               it("ifrs-full_CurrentLeaseLiabilities", "리스부채(유동)", 38), it("ifrs-full_Liabilities", "부채총계", 3902),
+               it("ifrs-full_NoncurrentLiabilities", "비유동 부채", 754), it("ifrs-full_LongtermBorrowings", "차입금", 649),
+               it("ifrs-full_NoncurrentLeaseLiabilities", "리스부채(비유동)", 42)]
+        r = D.debt_cur_rules(den, "thstrm_amount")
+        self.assertEqual((r["id"], r["pos"], r["name"], r["used"], r["section"]), (2393, 2393, 0.0, 2393, True))
+        self.assertEqual(D._sum(den, "acc_debt_cur", "thstrm_amount"), 2393)
+        self.assertEqual(D._sum(den, "acc_debt", "thstrm_amount"), 2393 + 38 + 649 + 42)       # 합계 규칙은 그대로
+        nostd = [it("ifrs_CurrentLiabilities", "유동부채", 6696), it("-표준계정코드 미사용-", "차입금및사채", 4248),
+                 it("-표준계정코드 미사용-", "기타유동부채", 101), it("ifrs_NoncurrentLiabilities", "비유동부채", 2965),
+                 it("-표준계정코드 미사용-", "차입금및사채", 2586)]
+        self.assertEqual(D._sum(nostd, "acc_debt_cur", "thstrm_amount"), 4248)
+        old = [it("x", "단기차입금", 100), it("x", "유동성장기부채", 50), it("x", "장기차입금", 300), it("x", "유동리스부채", 9)]
+        self.assertEqual(D._sum(old, "acc_debt_cur", "thstrm_amount"), 150)                 # 구역 표시가 없으면 예전 이름 규칙
+        self.assertGreaterEqual(D.PARSER_VERSION, 10)
+        from analyzer import factsheet as fs
+        self.assertIn("입력값 불일치: 유동 차입금 0억", fs.check_tag({"state": "불일치", "bad": ["유동 차입금 0억인데 차입금 10억"], "done": []}))
+        self.assertIn("보류 — 입력값 불일치", fs.check_tag({"state": "불일치", "bad": ["x"], "done": []}))
+        self.assertIn("[입력값 점검 일치: a / b]", fs.check_tag({"state": "일치", "bad": [], "done": ["a", "b"]}))
+        ex = fs.explain_change({"fy_common": 11_068_830, "common": 8_623_891, "fy_year": 2025, "as_of": "2026-09-30",
+                                "share_events": [{"kind": "cancel", "qty": 814_980, "ratio": None, "eff_date": "2026-02-10"},
+                                                 {"kind": "cancel", "qty": 1_629_959, "ratio": None, "eff_date": "2026-03-20"}]})
+        self.assertTrue(ex["ok"]); self.assertIn("소각 2건", ex["text"])
+        ex2 = fs.explain_change({"fy_common": 100, "common": 90, "fy_year": 2025, "as_of": "2026-09-30",
+                                 "share_events": [{"kind": "cancel", "qty": 5, "ratio": None, "eff_date": "2026-02-10"}]})
+        self.assertFalse(ex2["ok"]); self.assertEqual(ex2["left"], -5)
+
     def test_news_google_429_is_throttle_not_breakage(self):
         """구글 뉴스 HTTP 429 = 일시 차단: 쉬는 동안 요청 안 보냄 · 출처 경보 대신 '일시 차단' 표시 · 3일 넘게 성공이 없으면 그때 경보"""
         import datetime as _dt, io, urllib.error

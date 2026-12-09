@@ -111,6 +111,28 @@ def shares(c):
     return out
 
 
+def explain_change(s):
+    """연말 → 최근 보고서 보통주 변동을 분할·소각 공시(원문 값)로 설명할 수 있나. 반환: dict(ok, text, left) 또는 None(관련 공시 없음)"""
+    fy, cur = s.get("fy_common"), s.get("common")
+    if not fy or not cur or not s.get("fy_year"):
+        return None
+    start, end = f"{s['fy_year']}-12-31", (s.get("as_of") or "")[:10]
+    evs = [e for e in s.get("share_events") or [] if e.get("eff_date") and start < e["eff_date"] <= end]
+    if not evs:
+        return None
+    x, parts = float(fy), []
+    for e in sorted(evs, key=lambda e: e["eff_date"]):
+        if e["kind"] == "cancel" and e["qty"]:
+            x -= e["qty"]; parts.append(f"{e['eff_date']} 소각 {e['qty']:,.0f}주")
+        elif e["kind"] in ("split", "merge") and e["ratio"]:
+            x *= e["ratio"]; parts.append(f"{e['eff_date']} {'분할' if e['ratio'] >= 1 else '병합'} ×{e['ratio']:g}")
+    if not parts:
+        return None
+    n = sum(1 for p in parts if "소각" in p)
+    txt = (f"소각 {n}건 — " if n == len(parts) else "") + " · ".join(parts)
+    return {"ok": abs(x - cur) < 1, "text": txt, "left": cur - x}
+
+
 def shares_lines(s):
     if not s["common"]:
         return [f"- 주식 수: {MISSING} (DART 주식의 총수 현황을 받지 못함 — 시가총액은 역산 주식수로 계산돼 틀릴 수 있음)"]
@@ -118,7 +140,7 @@ def shares_lines(s):
          f"| 발행주식 | {_n(s['common'])} | {_n(s['pref'] or 0)} | {s['label']} · DART 주식의 총수 현황(접수번호 {s['rcept_no'] or '–'}) |",
          f"| 자사주 | {_n(s['treasury_common'] or 0)} | {_n(s['treasury_pref'] or 0)} | 같은 보고서 |",
          f"| 유통(발행 − 자사주) | {_n(s['float_common'])} | {_n((s['pref'] or 0) - (s['treasury_pref'] or 0))} | 계산 |"]
-    L.append(f"- **시가총액 기준**: 보통주 종가 {_n(s['price'])}원({s['price_asof'] or '–'}) × 보통주 **발행**주식 {_n(s['common'])}주"
+    L.append(f"- **시가총액 기준**: 보통주 주가 {_n(s['price'])}원({s['price_asof'] or '–'} {s.get('price_kind') or '종가'}) × 보통주 **발행**주식 {_n(s['common'])}주"
              f"(자사주 포함·우선주 제외, 거래소 기준) = {_n(s['mcap_issued'])}억원 · 앱 저장값 {_n(s['mcap_app'])}억원"
              + (f" · 유통 보통주 기준이면 {_n(s['mcap_float'])}억원" if s['treasury_common'] else ""))
     if s["pref"]:
@@ -136,8 +158,13 @@ def shares_lines(s):
     if s["period"] == "FY":
         L.append(f"- 주의: 올해 분기말 주식 수를 아직 못 받아 {s['label']} 주식 수를 씀 — 그 뒤 합병·증자·소각이 있었으면 어긋남")
     elif s["fy_common"] and abs(s["common"] - s["fy_common"]) >= 1:
-        L.append(f"- {s['fy_year']}년말 보통주 {_n(s['fy_common'])}주 → {s['label']} {_n(s['common'])}주({s['common'] - s['fy_common']:+,.0f}주)"
-                 + (f" · 앱이 아는 주식 변동: {'; '.join(s['events_since_fy'][:4])}" if s["events_since_fy"] else " · 원인 공시(합병·증자·전환·소각)를 확인할 것"))
+        head = f"- {s['fy_year']}년말 보통주 {_n(s['fy_common'])}주 → {s['label']} {_n(s['common'])}주({s['common'] - s['fy_common']:+,.0f}주)"
+        ex = explain_change(s)
+        if ex and ex["ok"]:
+            L.append(head + f" · **설명됨**({ex['text']} — 공시 원문으로 계산한 값과 일치)")
+        else:
+            L.append(head + (f" · 공시로 설명되는 변동: {ex['text']} → 남은 차이 {ex['left']:+,.0f}주 — 원인 공시(합병·증자·전환·소각)를 확인할 것" if ex else
+                             (f" · 앱이 아는 주식 변동: {'; '.join(s['events_since_fy'][:4])}" if s["events_since_fy"] else " · 원인 공시(합병·증자·전환·소각)를 확인할 것")))
     return L
 
 
@@ -303,9 +330,116 @@ def maturity_line(m):
     if not m or m["share"] is None:
         return f"- 1년 내 만기 비중: {MISSING}(유동 차입금 줄을 못 읽음 — [갱신] 뒤 다시 확인)"
     t = f"- 1년 내 만기 비중 = 유동 차입금·사채 {_n(m['cur'])} ÷ 차입금·사채(리스 제외) {_n(m['tot'])} = **{m['share'] * 100:.1f}%**({m['when']})"
+    if m["cur"] == 0 and m["tot"]:
+        t += " · **[경고] 유동 차입금 0 — 차입금이 있는데 1년 내 만기가 0인 경우는 드묾, 원문 재무상태표 유동부채 확인**"
     if m["prev"]:
         t += f" · {m['prev'][0]}년말 {_n(m['prev'][1])} ÷ {_n(m['prev'][2])} = {m['prev'][3] * 100:.1f}%"
     return t
+
+
+# ---------------------------------------------------------------- 판정 입력값 점검(2026-12-09 N1·E1·E2)
+def _raw_list(code, rcept_no):
+    """그 값이 나온 DART 재무제표 원본 응답(보관본). 없으면 None"""
+    import glob
+    import json
+    import os
+    from . import config, pipeline
+    if not rcept_no:
+        return None
+    fs = glob.glob(os.path.join(pipeline.RAW_DIR, code, f"dart_*_CFS_{rcept_no}.json"))
+    fs += [f for f in glob.glob(os.path.join(config.SEED_DIR, code, "dart_*_CFS*.json")) if f not in fs]
+    for f in fs:
+        try:
+            with open(f, encoding="utf-8") as fh:
+                lst = (json.load(fh).get("list") or [])
+        except (OSError, ValueError):
+            continue
+        if lst and lst[0].get("rcept_no") == rcept_no:
+            return lst
+    return None
+
+
+def _col(lst, y):
+    by = int(lst[0]["bsns_year"])
+    return {by: "thstrm_amount", by - 1: "frmtrm_amount", by - 2: "bfefrmtrm_amount"}.get(y, "thstrm_amount")
+
+
+def _warn10(conn, code, y, per, metrics):
+    """같은 항목·같은 연도·같은 기간에 '출처 간 불일치'(검증 10번) 경고가 있으면 그 문장들"""
+    from .validate import metric_label
+    out = []
+    for m in metrics:
+        tag = f"{metric_label(m)} {per} 보고서" if per != "FY" else f"{metric_label(m)} 보고서"
+        try:
+            rows = conn.execute("SELECT message FROM validation WHERE stock_code=? AND check_no=10 AND fiscal_year=? AND metric=? AND level IN ('WARN','FAIL')",
+                                (code, y, m)).fetchall()
+        except Exception:      # noqa: BLE001
+            rows = []
+        out += [f"{y}{'' if per == 'FY' else ' ' + per} {r['message'][:90]}" for r in rows if r["message"].startswith(tag)]
+    return out
+
+
+def input_checks(c, t=None):
+    """판정 기준 줄마다 입력값 점검. 같은 OpenDART 원본을 서로 다른 규칙(계정 ID · 유동부채 위치 · 이름)으로 다시 읽어 맞춰 보고,
+    같은 항목·연도·기간의 '보고서 간 불일치' 경고를 확인한다(같은 자료를 다시 읽는 것이라 '원문 대조'라고 쓰지 않음).
+    반환: {1|2|3|4: dict(state='일치'|'불일치'|'점검 없음', done=[한 일], bad=[문제])}"""
+    from .collectors import dart
+    t = t or ttm(c)
+    y, per = c.pt
+    cy, tp = c.cy, t.get("per")
+    R = {k: {"done": [], "bad": []} for k in (1, 2, 3, 4)}
+    # ② 1년 내 만기 · 현금성 · 단기금융 · 잉여현금
+    if y is not None:
+        g = lambda k: c.v(y, k, per)
+        debt, lease, cur = g("acc_debt"), g("acc_lease_face") or 0, g("acc_debt_cur")
+        if debt is not None and debt - lease > 0 and (cur or 0) == 0:
+            R[2]["bad"].append(f"유동 차입금 0억인데 차입금·사채(리스 제외) {(debt - lease) / 1e8:,.0f}억 — 원문 확인")
+        f = db.current_fact(c.conn, c.code, y, "acc_debt_cur", per)
+        lst = _raw_list(c.code, f["source_ref"] if f else None)
+        if lst is None:
+            R[2]["bad"].append("유동 차입금: 원본 보관본이 없어 규칙 대조 못 함")
+        else:
+            r = dart.debt_cur_rules(lst, _col(lst, y))
+            e = lambda v: "–" if v is None else f"{v / 1e8:,.1f}억"
+            R[2]["done"].append(f"유동 차입금 계정 ID {e(r['id'])} · 유동부채 위치 {e(r['pos']) if r['section'] else '구역 못 찾음'} · 이름 {e(r['name'])}")
+            if cur is not None and r["used"] is not None and abs(cur - r["used"]) > max(0.5e8, abs(r["used"]) * 0.01):
+                R[2]["bad"].append(f"유동 차입금 앱 저장값 {e(cur)} vs 원본 다시 읽은 값 {e(r['used'])}([갱신] 필요)")
+            if r["section"] and r["pos"] is not None and cur is not None and abs(cur - r["pos"]) > max(0.5e8, abs(r["pos"]) * 0.01):
+                R[2]["bad"].append(f"유동 차입금 앱 {e(cur)} vs 유동부채 위치 규칙 {e(r['pos'])}")
+            ci = dart._find([it for it in lst if dart._norm_id(it.get("account_id")) == "ifrs-full_CashAndCashEquivalents"], "acc_cash_only", _col(lst, y))
+            cn = next((dart._num(it.get(_col(lst, y))) for it in lst if it.get("sj_div") == "BS"
+                       and dart.re.sub(r"\s", "", it.get("account_nm", "")) == "현금및현금성자산"), None)
+            if ci is not None and cn is not None:
+                R[2]["done"].append("현금성자산 계정 ID·이름 " + ("일치" if abs(ci - cn) < 1e6 else "다름"))
+                if abs(ci - cn) >= 1e6:
+                    R[2]["bad"].append(f"현금성자산 계정 ID {ci / 1e8:,.1f}억 vs 이름 {cn / 1e8:,.1f}억")
+        w = _warn10(c.conn, c.code, y, per, ("acc_debt_cur", "acc_debt", "acc_cash_only", "acc_stfin", "acc_cash"))
+        if tp:
+            for yy, pp in ((cy, tp), (cy - 1, "FY"), (cy - 1, tp)):
+                w += _warn10(c.conn, c.code, yy, pp, ("acc_ocf", "acc_capex_ppe"))
+        R[2]["done"].append("보고서 간 불일치 경고 확인")
+        R[2]["bad"] += [f"보고서 간 불일치: {x}" for x in w]
+    # ① 누적 영업이익
+    if tp:
+        R[1]["done"].append("보고서 간 불일치 경고 확인(누적 영업이익)")
+        R[1]["bad"] += [f"보고서 간 불일치: {x}" for x in _warn10(c.conn, c.code, cy, tp, ("acc_op",))]
+    # ③ 주식 수
+    R[3]["done"].append("기준일 뒤 분할·병합·소각 공시 확인")
+    # ④ 컨센서스는 증권사 평균이라 원본 대조 대상이 아님
+    for k, v in R.items():
+        v["state"] = "불일치" if v["bad"] else ("일치" if v["done"] else "점검 없음")
+    return R
+
+
+def check_tag(r):
+    if r is None:
+        return ""
+    if r["state"] == "불일치":
+        return (" · **[입력값 불일치: " + " / ".join(r["bad"][:3]) + (f" 외 {len(r['bad']) - 3}건" if len(r["bad"]) > 3 else "")
+                + "] → 이 줄은 판정하지 말고 '보류 — 입력값 불일치'로 적을 것**")
+    if r["state"] == "일치":
+        return " · [입력값 점검 일치: " + " / ".join(r["done"]) + "]"
+    return " · [입력값 점검 없음]"
 
 
 # ---------------------------------------------------------------- 최근 12개월(누적값으로 계산 — 분기 단독 실적은 2단계)
@@ -513,7 +647,17 @@ def criteria(c, s=None, h=None, t=None):
         fb.append(f"{y}E EPS " + (f"{v:+.1f}%" if v is not None else "자료 없음") + (f"({tag})" if tag else "") + f" → {f:.2f}")
     l5 = ("- 보정계수 근거(앱 계산): " + " / ".join(fb)
           + f" (규칙: EPS 컨센서스 3개월 변화가 {standards.DEEP_DROP:+.0f}%보다 나쁘거나 적자전환·적자확대면 {standards.CUT_DEEP}, 아니면 {standards.CUT_NORMAL})")
-    return {"lines": [l1, l2, l3, l4, l5], "fair": rows, "need_q": need, "liq": r}
+    try:
+        ic = input_checks(c, t)
+    except Exception as e:     # noqa: BLE001 — 점검이 실패해도 요청문은 만든다
+        ic = {k: {"state": "불일치", "done": [], "bad": [f"입력값 점검 실패({type(e).__name__})"]} for k in (1, 2, 3, 4)}
+    sa = s.get("adj") or {}
+    if sa.get("pending") or sa.get("unknown"):
+        ic[3]["bad"] += sa.get("unknown", [])
+        ic[3]["state"] = "불일치" if ic[3]["bad"] else ic[3]["state"]
+    l1, l2, l3 = l1 + check_tag(ic[1]), l2 + check_tag(ic[2]), l3 + check_tag(ic[3])
+    l4 += " · [증권사 평균 — 원본 대조 대상 아님]"
+    return {"lines": [l1, l2, l3, l4, l5], "fair": rows, "need_q": need, "liq": r, "checks": ic}
 
 
 def fair_lines(cr, s, h):
@@ -539,9 +683,11 @@ def eps_check_lines(c, h):
     ni, eps = D.eok(ly, "acc_ni_owner"), D.v(ly, "acc_eps_basic")
     hy = h["actual"].get(ly)
     sh = (D.v(ly, "shares_common") or 0) + (D.v(ly, "shares_pref") or 0) - (D.v(ly, "treasury_common") or 0) - (D.v(ly, "treasury_pref") or 0)
-    t = f"- EPS 검증({ly}): (지배순이익 {ni:,.1f} − 신종자본증권 이익분배금 {_n(hy, 1) if hy is not None else '0'})억 ÷ EPS {eps:,.0f}원 = "
+    t = (f"- EPS 검증({ly}): (지배순이익 {ni:,.1f} − 신종자본증권 이익분배금 {_n(hy, 1) if hy is not None else '0'})억 ÷ "
+         f"회사 공시 EPS {eps:,.0f}원(DART 손익계산서 기본주당이익 — 가중평균 주식 수 기준) = ")
     imp = (ni - (hy or 0)) * 1e8 / eps
-    t += f"{imp:,.0f}주 vs {ly}년말 유통주식 " + (f"{sh:,.0f}주({imp / sh - 1:+.1%})" if sh else f"{MISSING}(주식 수 자료 없음)")
+    t += (f"{imp:,.0f}주 vs {ly}년말 유통주식" + (f"(발행 {D.v(ly, 'shares_common'):,.0f} + 우선 − 자사주, {ly} 사업보고서) {sh:,.0f}주({imp / sh - 1:+.1%})"
+                                                if sh else f" {MISSING}(주식 수 자료 없음)"))
     if hy is None and h["has"]:
         t += f" · 주의: 신종자본증권이 있는데 {ly}년 이익분배금을 못 읽어 빼지 못함"
     # A2: 그 뒤 분할·병합이 있으면 이 줄은 바뀌기 전 주당 단위 — 표시하고 바뀐 뒤 값을 함께(비율은 공시 원문)

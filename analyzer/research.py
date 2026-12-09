@@ -413,12 +413,15 @@ def _news(conn, code, since):
     return out or ["(최근 3개월 뉴스 기록 없음)"]
 
 
-def _validation(conn, code):
+def _validation(conn, code, since_year=None):
     """지금 검증 표의 경고·실패 전부(연도 포함). 예전에는 가장 늦은 실행 시각 줄만 골라, 가치평가 점검(11·12번)이 뒤에 다시 쓰면
     EPS·정정 경고가 빠졌음(2026-12-07 수정 — validate.run이 회사별로 지우고 새로 쓰므로 표에는 최신 결과만 있음)"""
-    groups = {}
+    groups, old_n = {}, 0
     for x in conn.execute("SELECT level, check_name, fiscal_year, message FROM validation WHERE stock_code=? AND level IN ('WARN','FAIL') "
                           "ORDER BY CASE level WHEN 'FAIL' THEN 0 ELSE 1 END, check_no, fiscal_year DESC", (code,)):
+        if since_year and x["fiscal_year"] and x["fiscal_year"] < since_year:     # v4.2: 최근 5년만(머리말 규칙과 맞춤, 2026-12-09 E6)
+            old_n += 1
+            continue
         yr = f" {x['fiscal_year']}" if x["fiscal_year"] else ""
         line = f"- [{x['level']}] {x['check_name']}{yr}: {x['message']}"[:240]
         g = groups.setdefault((x["level"], x["check_name"]), [])
@@ -427,6 +430,8 @@ def _validation(conn, code):
     out = []
     for (lv, nm), g in groups.items():           # 항목마다 최근 3줄까지(한 항목이 다른 경고를 밀어내지 않게)
         out += g[:3] + ([f"  - [{lv}] {nm} 같은 경고 {len(g) - 3}건 더(앱 '검증' 화면에서 전부 확인)"] if len(g) > 3 else [])
+    if old_n:
+        out.append(f"- ({since_year}년 이전 경고 {old_n}건은 생략 — 결론에 영향이 있을 때만 앱 '검증' 화면에서 확인)")
     return out
 
 
@@ -533,7 +538,7 @@ def _known(conn, code, P, today, x=None):
     g6 = _good6(conn, code, P)
     if g6:
         L += ["", "### 앱 판정 요약"] + [f"- {g6[0]}"] + g6[1:]
-    va = _validation(conn, code)
+    va = _validation(conn, code, (cy - 5) if x else None)
     if va:
         L += ["", "### 앱 검증에서 걸린 항목 (DART·컨센서스 숫자 대조 경고)"] + va
     L += ["", "### 최근 6개월 공시 (제목)"] + _disclosures(conn, code, s6)
@@ -542,7 +547,8 @@ def _known(conn, code, P, today, x=None):
     if hj:
         L += ["", "### 이전 조사(한장조사) 요약 — 이미 조사된 내용이니 반복하지 말고, 그 뒤 바뀐 것만 확인해 주세요"] + [f"- {hj[0]}"] + hj[1:]
     L += ["", "### 주가 (숫자를 먼저 보고 가격은 마지막에)",
-          f"- 주가: {_n(price)}원" + (f" ({str(pr_row['as_of'] or pr_row['collected_at'] or '')[:10]} 기준)" if pr_row else "") +
+          f"- 주가: {_n(price)}원" + ((f" ({x['price_tag']})" if x and x.get("price_tag") else
+                                    f" ({str(pr_row['as_of'] or pr_row['collected_at'] or '')[:10]} 기준)") if pr_row else "") +
           (f" · 시가총액 {_n(mcap)}억원" if mcap else "")]
     return {"name": name, "ind": ind, "ind_label": ind_label, "lines": L}
 
@@ -943,7 +949,8 @@ def v42_data(conn, code, P, today=None):
             "x": {"shares": fs.shares_lines(s), "nd": fs.nd_lines(c), "maturity": fs.maturity_line(fs.maturity(c)),
                   "lev": fs.leverage_lines(c, t), "hybrid": fs.hybrid_lines(h, conn, code), "eps": fs.eps_check_lines(c, h),
                   "seg_jumps": fs.segment_jumps(conn, code), "fair": fs.fair_lines(cr, s, h),
-                  "events": fs.confirmed_events(conn, code, c.today)}}
+                  "events": fs.confirmed_events(conn, code, c.today),
+                  "price_tag": f"{s['price_asof'] or '–'} {s.get('price_kind') or '종가'}"}}
 
 
 def _criteria_block(cr):

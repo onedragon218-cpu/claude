@@ -32,6 +32,8 @@ CHECKS = [
     ("C3", "주식 수 급변 + 당시 종가 없음", "확인", "연말 보통주 수가 전년보다 5% 넘게 바뀌었는데 그 전 해의 당시 실제 종가(수정 전)가 없음 — 시가총액·연말 PBR이 수정주가로 계산돼 어긋날 수 있음"),
     ("C4", "10년 주가 기록 상태", "참고", "키움 10년 주가 기록(수정주가·수정 전) 수집 실패 또는 당시 실제 종가가 빠진 해"),
     ("D1", "차입금 미식별", "참고", "최근 결산에서 본문 차입금이 실제 차입을 못 담음 → 순차입금·DCF 계산 안 함"),
+    ("D2", "유동 차입금 0", "확인", "가장 최근 재무상태표에 차입금·사채(리스 제외)가 있는데 1년 내 만기(유동 차입금)가 0 — 판정 ② 입력값 확인(2026-12-09 덴티움)"),
+    ("D3", "유동 차입금 규칙 변경으로 바뀜", "참고", "해석 규칙 v10(계정 ID·유동부채 위치)으로 유동 차입금이 바뀐 회사·시점 — 예전 판정 ②를 다시 볼 것"),
     ("E1", "컨센서스 두 출처 차이", "참고", "WiseReport와 FnGuide 추정이 매출 10%·영업이익·EPS 15% 넘게 다름"),
 ]
 NAME = {c[0]: c for c in CHECKS}
@@ -222,6 +224,22 @@ def run(conn, P=None, progress=None):
                 hid, why = standards.hidden_debt(v(ly, "acc_debt"), v(ly - 1, "acc_debt"), ip, v(ly, "acc_assets"))
                 if hid:
                     hit("D1", code, f"{ly} {why}" + evidence(code, ly, "acc_debt", r"차입|사채|금융부채|리스부채|부채총계"))
+        # D2·D3 유동 차입금(2026-12-09)
+        lastbs = conn.execute("SELECT fiscal_year y, period p FROM facts WHERE stock_code=? AND metric='acc_debt' AND is_current=1 AND value IS NOT NULL "
+                              "ORDER BY fiscal_year DESC, CASE period WHEN 'FY' THEN 4 WHEN 'Q3' THEN 3 WHEN 'H1' THEN 2 ELSE 1 END DESC LIMIT 1",
+                              (code,)).fetchone()
+        if lastbs:
+            checked["D2"] += 1
+            g2 = lambda k: (db.current_fact(conn, code, lastbs["y"], k, lastbs["p"]) or {"value": None})["value"]
+            dx = (g2("acc_debt") or 0) - (g2("acc_lease_face") or 0)
+            if dx > 1e8 and (g2("acc_debt_cur") or 0) == 0:
+                hit("D2", code, f"{lastbs['y']} {lastbs['p']} 차입금·사채(리스 제외) {dx / 1e8:,.0f}억 · 유동 차입금 0")
+        checked["D3"] += 1
+        for r in conn.execute("SELECT f.fiscal_year y, f.period p, f.value v, (SELECT o.value FROM facts o WHERE o.stock_code=f.stock_code AND "
+                              "o.fiscal_year=f.fiscal_year AND o.period=f.period AND o.metric=f.metric AND o.version=f.version-1) pv "
+                              "FROM facts f WHERE f.stock_code=? AND f.metric='acc_debt_cur' AND f.is_current=1 AND f.version>1", (code,)):
+            if r["pv"] is not None and r["v"] is not None and abs(r["v"] - r["pv"]) >= 1e8:
+                hit("D3", code, f"{r['y']} {r['p']} 유동 차입금 {r['pv'] / 1e8:,.0f}억 → {r['v'] / 1e8:,.0f}억")
         # E1 컨센서스 두 출처
         cons = {(r["target_year"], r["metric"]): r["value"] for r in db.latest_consensus(conn, code)}
         for y in (cy, cy + 1, cy + 2):
