@@ -100,6 +100,8 @@ ACCOUNTS = {
     "acc_cff": "재무활동 현금흐름(원)",
     "acc_fx": "현금 환율변동효과(원)",
     "acc_eps_basic": "기본주당순이익(원, 보통주)",
+    "acc_fin_income": "금융수익(원)",
+    "acc_fin_cost": "금융원가(원)",
     "shares_common": "보통주 발행주식수(주, 연말)",
     "shares_pref": "우선주 발행주식수(주, 연말)",
     "treasury_common": "보통주 자기주식수(주, 연말)",

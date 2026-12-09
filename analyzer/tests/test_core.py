@@ -1250,6 +1250,37 @@ class T(unittest.TestCase):
                                  "share_events": [{"kind": "cancel", "qty": 5, "ratio": None, "eff_date": "2026-02-10"}]})
         self.assertFalse(ex2["ok"]); self.assertEqual(ex2["left"], -5)
 
+    def test_trust_daily_and_nonop(self):
+        """N5(2026-12-09): 자사주 신탁 일별 취득 중 기준일 뒤 · 오늘까지만 자사주에 더함(보고서끼리 겹친 날은 한 번) ·
+        N4: 최근 분기 단독 영업외손익 = 이번 누적 − 직전 누적, 기타 = 세전 − 영업 − 금융수익 + 금융원가 · 4분기 필요 지배 순이익"""
+        import types
+        from analyzer.collectors import dart_shares as S
+        from analyzer import factsheet as fs
+        ev = [{"kind": "trust", "rcept_no": "T1", "rcept_dt": "20260915", "eff_date": "2026-09-14",
+               "daily": [("2026-09-25", 10_000, 0), ("2026-10-02", 20_000, 0), ("2026-10-05", 5_000, 1_000)]},
+              {"kind": "trust", "rcept_no": "T2", "rcept_dt": "20261015", "eff_date": "2026-10-14",
+               "daily": [("2026-10-05", 5_000, 1_000), ("2026-12-20", 9_000, 0)]}]
+        r = S.adjust({"common": 1_000_000, "treasury_common": 50_000}, ev, "2026-09-30", "2026-12-09")
+        self.assertEqual(r["common"], 1_000_000)
+        self.assertEqual(r["treasury_common"], 50_000 + 20_000 + 4_000)      # 09-25(기준일 전)·12-20(오늘 뒤) 제외, 10-05 한 번
+        self.assertIn("자사주 신탁 취득 +24,000주", r["steps"][-1])
+        V = {("H1", "acc_revenue"): 1400e8, ("Q3", "acc_revenue"): 2390.08e8, ("H1", "acc_op"): 305.39e8, ("Q3", "acc_op"): 464.53e8,
+             ("H1", "acc_fin_income"): 194.77e8, ("Q3", "acc_fin_income"): 97.43e8, ("H1", "acc_fin_cost"): 113.10e8,
+             ("Q3", "acc_fin_cost"): 282.84e8, ("H1", "acc_pretax"): 395.74e8, ("Q3", "acc_pretax"): 282.89e8,
+             ("H1", "acc_ni_owner"): 311.08e8, ("Q3", "acc_ni_owner"): 231.65e8}
+        D = types.SimpleNamespace(eok=lambda y, k, per="FY": None if V.get((per, k)) is None else V[(per, k)] / 1e8,
+                                  c=lambda y, m: {"net_income": 300.0}.get(m), latest_interim=lambda: "Q3")
+        n = fs.nonop(types.SimpleNamespace(D=D, cy=2026))
+        q = n["q3m"]
+        self.assertAlmostEqual(q["acc_op"], 159.14, 2); self.assertAlmostEqual(q["acc_fin_income"], -97.34, 2)
+        self.assertAlmostEqual(q["acc_fin_cost"], 169.74, 2); self.assertAlmostEqual(q["acc_ni_owner"], -79.43, 2)
+        self.assertAlmostEqual(q["other"], -112.85 - 159.14 + 97.34 + 169.74, 2)
+        self.assertAlmostEqual(n["need_ni"], 300.0 - 231.65, 2)
+        L = fs.nonop_lines(n)
+        self.assertIn("3분기 단독", L[0]); self.assertIn("4분기 필요 지배주주 순이익", L[1])
+        D.c = lambda y, m: None
+        self.assertIsNone(fs.nonop(types.SimpleNamespace(D=D, cy=2026))["need_ni"])     # 컨센서스 없으면 비움
+
     def test_news_google_429_is_throttle_not_breakage(self):
         """구글 뉴스 HTTP 429 = 일시 차단: 쉬는 동안 요청 안 보냄 · 출처 경보 대신 '일시 차단' 표시 · 3일 넘게 성공이 없으면 그때 경보"""
         import datetime as _dt, io, urllib.error

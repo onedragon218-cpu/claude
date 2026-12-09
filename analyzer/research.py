@@ -520,6 +520,8 @@ def _known(conn, code, P, today, x=None):
         L += ["", "### 기준 자료 — 순차입금 세 가지와 만기"] + x["nd"] + [x["maturity"]]
         L += ["", "### 기준 자료 — 수익성·빚 지표(연간과 최근 12개월)"] + x["lev"]
         L += ["", "### 기준 자료 — 신종자본증권"] + x["hybrid"] + x["eps"]
+        if x.get("nonop"):
+            L += ["", "### 기준 자료 — 영업외손익(최근 분기 단독 · 판정에 쓰지 않는 참고)"] + x["nonop"]
         if x.get("events"):
             L += ["", "### 확정 사건 — 주식 수·회사 범위를 바꾸는 공시(최근 1년, 날짜순 · 분할·소각은 원문 표에서 읽은 값)"] + x["events"]
     L += ["", f"- 업종: {ind_label} (업종코드 {ind or '–'})", seg]
@@ -949,6 +951,7 @@ def v42_data(conn, code, P, today=None):
             "x": {"shares": fs.shares_lines(s), "nd": fs.nd_lines(c), "maturity": fs.maturity_line(fs.maturity(c)),
                   "lev": fs.leverage_lines(c, t), "hybrid": fs.hybrid_lines(h, conn, code), "eps": fs.eps_check_lines(c, h),
                   "seg_jumps": fs.segment_jumps(conn, code), "fair": fs.fair_lines(cr, s, h),
+                  "nonop": fs.nonop_lines(cr.get("nonop")),
                   "events": fs.confirmed_events(conn, code, c.today),
                   "price_tag": f"{s['price_asof'] or '–'} {s.get('price_kind') or '종가'}"}}
 

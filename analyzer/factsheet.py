@@ -99,6 +99,12 @@ def shares(c):
     try:
         from .collectors import dart_shares
         evs = db.shev_list(c.conn, c.code)
+        for e in evs:                       # 신탁 취득상황보고서: 일별 취득 줄은 보관 원문에서(DB에는 요약만)
+            if e["kind"] == "trust":
+                try:
+                    e["daily"] = dart_shares.trust_detail(dart_shares.load(c.code, e["rcept_no"], allow_fetch=False))["daily"]
+                except Exception:          # noqa: BLE001
+                    e["daily"] = []
         out["share_events"] = evs
         a = dart_shares.adjust({"common": cm, "treasury_common": tc}, evs, q["as_of"] or (f"{q['year']}-12-31" if q["year"] else ""), today) \
             if cm else None
@@ -529,6 +535,58 @@ def segment_jumps(conn, code):
 
 
 # ---------------------------------------------------------------- A10 판정 기준
+PREV_PER = {"Q3": "H1", "H1": "Q1", "Q1": None}
+
+
+def nonop(c, per=None):
+    """최근 분기 단독(3개월) 영업외손익 분해(억원). 2026-12-09 N4.
+    단독 = 이번 누적 − 직전 누적(1분기는 누적 그대로). 기타 = 세전이익 − 영업이익 − 금융수익 + 금융원가(계산값).
+    값 하나라도 없으면 그 칸은 None — 짐작해 채우지 않는다"""
+    D, cy = c.D, c.cy
+    per = per or D.latest_interim()
+    if not per:
+        return None
+    pp = PREV_PER[per]
+    keys = ("acc_revenue", "acc_op", "acc_fin_income", "acc_fin_cost", "acc_pretax", "acc_ni_owner")
+    out = {"per": per, "q": {"Q1": 1, "H1": 2, "Q3": 3}[per], "cum": {}, "q3m": {}}
+    for k in keys:
+        cur = D.eok(cy, k, per)
+        prev = D.eok(cy, k, pp) if pp else 0.0
+        out["cum"][k] = cur
+        out["q3m"][k] = None if cur is None or prev is None else cur - prev
+    q = out["q3m"]
+    if None not in (q["acc_pretax"], q["acc_op"], q["acc_fin_income"], q["acc_fin_cost"]):
+        q["other"] = q["acc_pretax"] - q["acc_op"] - q["acc_fin_income"] + q["acc_fin_cost"]
+    else:
+        q["other"] = None
+    q["margin"] = q["acc_op"] / q["acc_revenue"] * 100 if q["acc_op"] is not None and q["acc_revenue"] else None
+    ni_c = D.c(cy, "net_income")
+    cum_ni = out["cum"]["acc_ni_owner"]
+    out["need_ni"] = ni_c - cum_ni if ni_c is not None and cum_ni is not None else None
+    out["ni_cons"] = ni_c
+    return out
+
+
+def nonop_lines(n):
+    """기준 자료 줄. 판정에 쓰지 않는 참고 값"""
+    if not n:
+        return []
+    q, qn = n["q3m"], f"{n['q']}분기"
+    if q["acc_op"] is None:
+        return [f"- {qn} 단독 영업외손익: {MISSING}(누적 영업이익 또는 직전 누적 없음)"]
+    f = lambda x: _n(x, 1)
+    L = [f"- {qn} 단독(3개월, 계산값 = 이번 누적 − 직전 누적) 영업이익 {f(q['acc_op'])}억"
+         + (f" · 금융수익 {f(q['acc_fin_income'])}억 · 금융원가 {f(q['acc_fin_cost'])}억" if q["acc_fin_income"] is not None else
+            f" · 금융수익·금융원가 {MISSING}(공시에 줄 없음)")
+         + (f" · 기타 영업외 {f(q['other'])}억(세전 − 영업 − 금융수익 + 금융원가)" if q["other"] is not None else "")
+         + f" → 세전이익 {f(q['acc_pretax'])}억 · 지배주주 순이익 {f(q['acc_ni_owner'])}억"]
+    if n["need_ni"] is not None:
+        rest = "4분기" if n["q"] == 3 else f"남은 {4 - n['q']}개 분기"
+        L.append(f"- {rest} 필요 지배주주 순이익(계산값): {f(n['need_ni'])}억 = {n['ni_cons'] and _n(n['ni_cons'])}억(올해 컨센서스 순이익) − "
+                 f"{f(n['cum']['acc_ni_owner'])}억({n['q']}분기 누적 지배주주 순이익) — 영업이익은 맞는데 EPS가 내렸으면 이 값과 영업외손익을 같이 볼 것")
+    return L
+
+
 def criteria(c, s=None, h=None, t=None):
     """반환: dict(lines=[판정 기준 4줄], parts=...). 숫자가 없으면 [미수집]·[수동 입력]"""
     from . import standards
@@ -550,6 +608,15 @@ def criteria(c, s=None, h=None, t=None):
     l1 = (f"- {lab} 영업이익: 최저 증권사 {lab} 추정({MANUAL} — 앱이 증권사별 추정치를 받지 않음) ≥ 필요치 {q_txt} → 검토 계속 / "
           "미만 → 제외 쪽 / 최저 추정을 증권사 원문으로 못 찾으면 → 보류"
           + (" (3분기 단독 실적과의 비교는 참고로만 적는다)" if nq == 1 else ""))
+    # N3 가(2026-12-09): 보조 지표 — 판정 기준은 그대로(최저 증권사 원문 없으면 보류)
+    no = nonop(c, per)
+    crev = D.c(cy, "revenue")
+    crev_cum = D.eok(cy, "acc_revenue", per) if per else None
+    if need is not None and crev is not None and crev_cum is not None and crev - crev_cum > 0:
+        nm = need / (crev - crev_cum) * 100
+        qm = no["q3m"]["margin"] if no else None
+        l1 += (f" · 참고(판정에 쓰지 않음): {lab} 필요 이익률 {nm:.1f}% = 필요 영업이익 {_n(need)} ÷ (컨센서스 매출 {_n(crev)} − 누적 매출 {_n(crev_cum)})"
+               + (f" vs 최근 분기 단독 이익률 {qm:.1f}%(차이 {nm - qm:+.1f}%p)" if qm is not None else ""))
     # 2) 유동성 비율
     m = maturity(c)
     nd = net_debt(c)
@@ -656,8 +723,10 @@ def criteria(c, s=None, h=None, t=None):
         ic[3]["bad"] += sa.get("unknown", [])
         ic[3]["state"] = "불일치" if ic[3]["bad"] else ic[3]["state"]
     l1, l2, l3 = l1 + check_tag(ic[1]), l2 + check_tag(ic[2]), l3 + check_tag(ic[3])
+    if no and no.get("need_ni") is not None:
+        l4 += f" · 참고: 남은 분기 필요 지배주주 순이익 {_n(no['need_ni'], 1)}억(계산값 — 기준 자료 '영업외손익' 줄)"
     l4 += " · [증권사 평균 — 원본 대조 대상 아님]"
-    return {"lines": [l1, l2, l3, l4, l5], "fair": rows, "need_q": need, "liq": r, "checks": ic}
+    return {"lines": [l1, l2, l3, l4, l5], "fair": rows, "need_q": need, "liq": r, "checks": ic, "nonop": no}
 
 
 def fair_lines(cr, s, h):
@@ -726,6 +795,16 @@ def confirmed_events(conn, code, today, days=365):
         if e["kind"] in ("split", "merge") and e["ratio"]:
             what = (f"{dart_shares.KO[e['kind']]} 1주당 가액 {e['ratio']:g}:1 → 주식 수 ×{e['ratio']:g}"
                     + (f"(발행주식 {e['before']:,.0f} → {e['after']:,.0f}주)" if e["before"] and e["after"] else "") + " · 신주 효력발생일")
+        elif e["kind"] == "trust" and e["qty"] is not None:
+            try:
+                td = dart_shares.trust_detail(dart_shares.load(code, e["rcept_no"], allow_fetch=False))
+            except Exception:      # noqa: BLE001
+                td = {}
+            pe = td.get("period_end")
+            st = ("진행 중" if pe and pe >= tiso else "계약 기간 끝남") if pe else st
+            what = (f"자사주 신탁(계약 {td.get('contract_date') or '–'} ~ {pe or '–'} · 계약금액 {(e['before'] or 0) / 1e8:,.1f}억) "
+                    f"신탁 보유 {e['qty']:,.0f}주 · 취득금액 {(e['after'] or 0) / 1e8:,.1f}억({e['ratio'] or 0:.1f}%)"
+                    + (f" · 직접 보유 {td['A']:,.0f}주" if td.get("A") is not None else "") + " · 보고 기준일")
         elif e["kind"] == "cancel" and e["qty"]:
             what = f"자사주 보통주 {e['qty']:,.0f}주 소각" + (f"(소각 전 발행 {e['before']:,.0f}주)" if e["before"] else "") + " · 소각 예정일"
         else:

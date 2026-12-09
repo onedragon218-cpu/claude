@@ -607,7 +607,7 @@ def collect_business(conn, code, stats, has_key=False, corp_fn=None):
         except Exception as e:      # 공시 제목은 보조 자료라 실패해도 분석을 멈추지 않는다
             db.log_fetch(conn, "dart_events", code, code, False, 0, str(e)[:200])
     try:                                   # 주식분할·소각 공시 원문(주식 수 보정 · 2026-12-08 A1)
-        ensure_share_events(conn, code, stats, allow_fetch=True)
+        ensure_share_events(conn, code, stats, allow_fetch=True, corp_fn=corp_fn if has_key else None)
     except Exception as e:                 # noqa: BLE001
         stats.notes.append(f"주식분할·소각 공시 읽기 실패: {type(e).__name__}: {e}")
     if not db.fetched_recently(conn, "news", code, config.TTL_DAYS["news"], ok_only=True):
@@ -954,9 +954,23 @@ def ensure_hybrid(conn, code, stats=None, corp_fn=None, allow_fetch=True):
     conn.commit()
 
 
-def ensure_share_events(conn, code, stats=None, allow_fetch=True):
-    """주식 수를 바꾸는 공시(분할·병합·소각·감자): 앱이 받은 공시 제목에서 골라 원문 표를 읽음(2026-12-08 A1)"""
+def ensure_share_events(conn, code, stats=None, allow_fetch=True, corp_fn=None):
+    """주식 수를 바꾸는 공시(분할·병합·소각·감자·자사주 신탁 취득상황): 앱이 받은 공시 제목에서 골라 원문 표를 읽음(2026-12-08 A1, 12-09 N5)"""
     from .collectors import dart_shares as S
+    # 자사주 신탁 계약이 있으면 '신탁계약에의한 취득상황보고서'를 모든 공시 유형 목록에서 찾음(7일마다, 1년치)
+    if allow_fetch and corp_fn and not db.fetched_recently(conn, "dart_trust", code, 7, ok_only=True) and conn.execute(
+            "SELECT 1 FROM events WHERE stock_code=? AND REPLACE(title,' ','') LIKE '%신탁계약%' LIMIT 1", (code,)).fetchone():
+        try:
+            import datetime as _d
+            if stats:
+                stats.req("OpenDART")
+            lst = dart.fetch_disclosures(corp_fn(), (_d.date.today() - _d.timedelta(days=365)).strftime("%Y%m%d"), pblntf_ty=None, max_pages=3)
+            hits = [d for d in lst if S.kind_of(d.get("report_nm")) == "trust"]
+            for d in hits:
+                db.shev_add(conn, code, d["rcept_no"], d.get("rcept_dt"), (d.get("report_nm") or "").strip(), "trust")
+            db.log_fetch(conn, "dart_trust", code, code, True, len(hits), f"전체 공시 {len(lst)}건 중 신탁 취득상황보고서 {len(hits)}건")
+        except dart.DartUnavailable as e:
+            db.log_fetch(conn, "dart_trust", code, code, False, 0, str(e)[:200])
     for r in conn.execute("SELECT rcept_no, rcept_dt, title FROM events WHERE stock_code=? "
                           "UNION SELECT rcept_no, rcept_dt, report_nm FROM disclosures WHERE stock_code=?", (code, code)).fetchall():
         k = S.kind_of(r[2])

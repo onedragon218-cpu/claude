@@ -65,6 +65,9 @@ MAP.update({
     "acc_hybrid_paid": (("CF",), ["dart_InterestPaidToHybridBond"], ["신종자본증권이익분배금", "신종자본증권이자지급", "신종자본증권배당금지급",
                                                                       "신종자본증권분배금지급", "신종자본증권이자의지급", "영구채이자지급"]),
     "acc_hybrid_dist": (("SCE",), ["dart_InterestExpenseForHybridBond"], []),
+    # 영업외손익(2026-12-09 N4): 영업이익은 그대로인데 순이익·EPS만 움직인 원인을 숫자로. 금융수익은 음수일 수 있어 부호 그대로
+    "acc_fin_income": (("IS", "CIS"), ["ifrs-full_FinanceIncome"], ["금융수익", "금융이익"]),
+    "acc_fin_cost": (("IS", "CIS"), ["ifrs-full_FinanceCosts"], ["금융원가", "금융비용"]),
 })
 # 여러 줄을 더해야 하는 계정(재무상태표): 이름 규칙으로 찾는다
 SUM = {
@@ -80,12 +83,13 @@ SUM_REQUIRE = {"acc_debt_cur": re.compile(r"(차입금|차입부채|사채|유�
 SUM_EXCLUDE_KEY = {"acc_debt_cur": re.compile(r"리스")}
 SUM_EXCLUDE = re.compile(r"(사채할인|상환할증|전환권조정|대여금|이자|미지급|충당)")
 ALL_KEYS = list(MAP) + list(SUM)
-ABS_KEYS = {"acc_hybrid_paid", "acc_hybrid_dist", "acc_capex_ppe", "acc_capex_int", "acc_int_paid", "acc_int_paid_fin", "acc_dep", "acc_amort", "acc_rou_dep",
+ABS_KEYS = {"acc_fin_cost", "acc_hybrid_paid", "acc_hybrid_dist", "acc_capex_ppe", "acc_capex_int", "acc_int_paid", "acc_int_paid_fin", "acc_dep", "acc_amort", "acc_rou_dep",
             "acc_da_total"}   # 회사마다 부호 표기가 달라 절댓값 사용
 CF_KEYS = {"acc_hybrid_paid", "acc_hybrid_dist", "acc_ocf", "acc_capex_ppe", "acc_capex_int", "acc_int_paid", "acc_int_paid_fin", "acc_cfi", "acc_cff", "acc_fx",
            "acc_dep", "acc_amort", "acc_rou_dep", "acc_da_total"}
-FLOW = {"acc_revenue", "acc_op", "acc_ni", "acc_ni_owner", "acc_ni_nci", "acc_eps_basic", "acc_pretax", "acc_tax"} | CF_KEYS
-PARSER_VERSION = 10  # 10: 1년 내 만기 차입금을 계정 ID·유동부채 위치로도 셈(2026-12-09 덴티움) / 9: 신종자본증권·1년 내 만기 차입금·단기금융자산(2026-12-07 v4.2) / 계정을 늘리면 올린다(5: 지배·비지배 순이익 귀속 줄, 6: 차입부채 줄, 7: 중단영업으로 나눠 실은 귀속 줄, 8: 귀속 줄 허용 오차 — 2026-11-29) → 저장해 둔 원본 응답을 네트워크 없이 다시 해석
+FLOW = {"acc_revenue", "acc_op", "acc_ni", "acc_ni_owner", "acc_ni_nci", "acc_eps_basic", "acc_pretax", "acc_tax",
+        "acc_fin_income", "acc_fin_cost"} | CF_KEYS
+PARSER_VERSION = 11  # 11: 금융수익·금융원가(2026-12-09 N4) / 10: 1년 내 만기 차입금을 계정 ID·유동부채 위치로도 셈(2026-12-09 덴티움) / 9: 신종자본증권·1년 내 만기 차입금·단기금융자산(2026-12-07 v4.2) / 계정을 늘리면 올린다(5: 지배·비지배 순이익 귀속 줄, 6: 차입부채 줄, 7: 중단영업으로 나눠 실은 귀속 줄, 8: 귀속 줄 허용 오차 — 2026-11-29) → 저장해 둔 원본 응답을 네트워크 없이 다시 해석
 
 
 def _num(s):
@@ -474,7 +478,9 @@ def fetch_disclosures(corp, bgn_de, end_de=None, pblntf_ty="A", max_pages=10):
     """공시 목록. pblntf_ty: A=정기공시, I=거래소공시(관리종목·매매거래정지·상장폐지 등). 정정 공시는 [기재정정] 등이 붙는다."""
     out, page = [], 1
     while page <= max_pages:
-        p = dict(corp_code=corp, bgn_de=bgn_de, pblntf_ty=pblntf_ty, page_no=page, page_count=100)
+        p = dict(corp_code=corp, bgn_de=bgn_de, page_no=page, page_count=100)
+        if pblntf_ty:                      # 비우면 모든 공시 유형(2026-12-09 신탁 취득상황보고서 찾기)
+            p["pblntf_ty"] = pblntf_ty
         if end_de:
             p["end_de"] = end_de
         d = get_json("list.json", **p)
