@@ -55,7 +55,9 @@ MAP.update({
                 ["감가상각비", "유형자산감가상각비", "유형자산상각비"]),
     "acc_amort": (("CF",), ["dart_AdjustmentsForAmortisationExpense", "ifrs-full_AdjustmentsForAmortisationExpense"],
                   ["무형자산상각비"]),
-    "acc_rou_dep": (("CF",), [], ["사용권자산감가상각비", "사용권자산상각비"]),
+    # 2026-12-09 A7: 나이스정보통신은 '사용권자산감가상각비 조정'(dart_AdjustmentsForDepreciationRightofuseAssets) — 이름이 달라 못 읽었음
+    "acc_rou_dep": (("CF",), ["dart_AdjustmentsForDepreciationRightofuseAssets"],
+                    ["사용권자산감가상각비", "사용권자산상각비", "사용권자산감가상각비조정", "사용권자산상각비조정"]),
     "acc_da_total": (("CF",), ["ifrs-full_AdjustmentsForDepreciationAndAmortisationExpense"], ["감가상각비및무형자산상각비", "감가상각비와상각비"]),
     "acc_fx": (("CF",), ["ifrs-full_EffectOfExchangeRateChangesOnCashAndCashEquivalents"],
                ["현금및현금성자산에대한환율변동효과", "외화표시현금및현금성자산의환율변동효과", "현금및현금성자산의환율변동효과"]),
@@ -89,7 +91,7 @@ CF_KEYS = {"acc_hybrid_paid", "acc_hybrid_dist", "acc_ocf", "acc_capex_ppe", "ac
            "acc_dep", "acc_amort", "acc_rou_dep", "acc_da_total"}
 FLOW = {"acc_revenue", "acc_op", "acc_ni", "acc_ni_owner", "acc_ni_nci", "acc_eps_basic", "acc_pretax", "acc_tax",
         "acc_fin_income", "acc_fin_cost"} | CF_KEYS
-PARSER_VERSION = 11  # 11: 금융수익·금융원가(2026-12-09 N4) / 10: 1년 내 만기 차입금을 계정 ID·유동부채 위치로도 셈(2026-12-09 덴티움) / 9: 신종자본증권·1년 내 만기 차입금·단기금융자산(2026-12-07 v4.2) / 계정을 늘리면 올린다(5: 지배·비지배 순이익 귀속 줄, 6: 차입부채 줄, 7: 중단영업으로 나눠 실은 귀속 줄, 8: 귀속 줄 허용 오차 — 2026-11-29) → 저장해 둔 원본 응답을 네트워크 없이 다시 해석
+PARSER_VERSION = 12  # 12: 설비투자 품목별 취득 줄 합(A5)·사용권자산 상각 줄 이름(A7, 2026-12-09) / 11: 금융수익·금융원가(2026-12-09 N4) / 10: 1년 내 만기 차입금을 계정 ID·유동부채 위치로도 셈(2026-12-09 덴티움) / 9: 신종자본증권·1년 내 만기 차입금·단기금융자산(2026-12-07 v4.2) / 계정을 늘리면 올린다(5: 지배·비지배 순이익 귀속 줄, 6: 차입부채 줄, 7: 중단영업으로 나눠 실은 귀속 줄, 8: 귀속 줄 허용 오차 — 2026-11-29) → 저장해 둔 원본 응답을 네트워크 없이 다시 해석
 
 
 def _num(s):
@@ -241,6 +243,39 @@ def _find(lst, key, col):
     return None
 
 
+# 설비투자 계정(2026-12-09 A5): '유형자산의 취득' 합계 줄 없이 집기비품·기계장치·건설중인자산(유형) 등을 따로 싣는 회사가 있음
+# (나이스정보통신 2025: 표준 ID는 '회원권의 취득' 0원 한 줄뿐 → 무형 투자 40억이 0으로 잡혔음).
+# 규칙: 합계 줄(표준 ID 줄이 품목 이름이 아니거나, 이름이 '유형/무형자산의 취득')이 있으면 그 줄 · 없으면 품목별 취득 줄을 모두 더함(절댓값).
+CAPEX_ITEM = {
+    "acc_capex_ppe": re.compile(r"^(토지|건물|구축물|기계장치|차량운반구|차량|공구와기구|공기구|집기비품|비품|공구기구비품|시설장치|선박|항공기|"
+                                r"기타유형자산|건설중인자산(\(유형자산\)|\(유형\))?|사용권자산외유형자산)의?취득"),
+    "acc_capex_int": re.compile(r"^(소프트웨어|기타의?무형자산|개발비|산업재산권|특허권|상표권|회원권|라이선스|라이센스|시설이용권|"
+                                r"건설중인자산\((무형자산|무형)\)|건설중인무형자산)의?취득"),
+}
+
+
+def capex_rules(lst, key, col):
+    rx = CAPEX_ITEM[key]
+    _, ids, names = MAP[key]
+    total, items, seen = None, [], set()
+    for i, it in enumerate(lst):
+        if it.get("sj_div") != "CF":
+            continue
+        nm = re.sub(r"\s", "", it.get("account_nm", ""))
+        v = _num(it.get(col))
+        if v is None or "처분" in nm:
+            continue
+        is_std = _norm_id(it.get("account_id")) in ids
+        if rx.match(nm):
+            if i not in seen:
+                items.append(abs(v)); seen.add(i)
+        elif (is_std or nm in names) and total is None:
+            total = abs(v)
+    if total is not None:
+        return total
+    return sum(items) if items else None
+
+
 # 1년 내 만기 차입금(2026-12-09 덴티움 E1): 유동부채 아래 줄 이름이 그냥 '차입금'인 회사(계정 ID CurrentBorrowings…)를 0으로 셌음.
 # 이제 ① 계정 ID ② 재무상태표에서 '유동부채'와 '비유동부채(또는 부채총계)' 사이에 있는 차입금·사채 줄 ③ 이름이 '단기·유동'으로 시작하는 줄
 # 중 하나라도 맞으면 셈(②를 찾으면 ③은 쓰지 않음). 리스부채는 뺌(분모도 리스 제외 차입금·사채).
@@ -307,7 +342,7 @@ def _sum(lst, key, col):
 
 
 def _val(lst, key, col):
-    v = _sum(lst, key, col) if key in SUM else _find(lst, key, col)
+    v = _sum(lst, key, col) if key in SUM else (capex_rules(lst, key, col) if key in CAPEX_ITEM else _find(lst, key, col))
     if key == "acc_int_paid" and v is not None:
         # 이름으로 찾은 '이자지급'이 실제로는 재무활동 분류 줄이면 영업활동 이자로 보지 않는다
         has_op_id = any(_norm_id(it.get("account_id")) == "ifrs-full_InterestPaidClassifiedAsOperatingActivities" for it in lst)

@@ -610,6 +610,10 @@ def collect_business(conn, code, stats, has_key=False, corp_fn=None):
         ensure_share_events(conn, code, stats, allow_fetch=True, corp_fn=corp_fn if has_key else None)
     except Exception as e:                 # noqa: BLE001
         stats.notes.append(f"주식분할·소각 공시 읽기 실패: {type(e).__name__}: {e}")
+    try:                                   # 지역별·제품별 매출(최근 정기보고서 원문 · 2026-12-09 N8·A10)
+        ensure_sales_mix(conn, code, stats)
+    except Exception as e:                 # noqa: BLE001
+        stats.notes.append(f"지역별·제품별 매출 읽기 실패: {type(e).__name__}: {e}")
     if not db.fetched_recently(conn, "news", code, config.TTL_DAYS["news"], ok_only=True):
         row = conn.execute("SELECT name FROM companies WHERE stock_code=?", (code,)).fetchone()
         name = row["name"] if row else code
@@ -952,6 +956,33 @@ def ensure_hybrid(conn, code, stats=None, corp_fn=None, allow_fetch=True):
         except Exception as e:        # noqa: BLE001 — 한 건이 안 읽혀도 나머지는 계속
             db.hyiss_set(conn, d["rcept_no"], None, H.VERSION, f"읽기 실패: {type(e).__name__}: {e}"[:200])
     conn.commit()
+
+
+def latest_report(conn, code):
+    """가장 최근 정기보고서(접수번호, 연도, 기간, 누적 매출 원) — 매출 사실의 출처. 없으면 None"""
+    r = conn.execute("SELECT fiscal_year, period, value, source_ref FROM facts WHERE stock_code=? AND metric='acc_revenue' AND is_current=1 "
+                     "AND source='DART' AND source_ref IS NOT NULL AND period IN ('FY','Q1','H1','Q3') "
+                     "ORDER BY fiscal_year DESC, CASE period WHEN 'FY' THEN 4 WHEN 'Q3' THEN 3 WHEN 'H1' THEN 2 ELSE 1 END DESC LIMIT 1",
+                     (code,)).fetchone()
+    return (r["source_ref"], r["fiscal_year"], r["period"], r["value"]) if r and re.fullmatch(r"\d{14}", str(r["source_ref"])) else None
+
+
+def ensure_sales_mix(conn, code, stats=None):
+    """최근 정기보고서 원문(DART 뷰어 · 키 필요 없음)의 영업부문 주석·주요 제품 표를 한 번 받아 보관. 실패하면 7일 뒤 다시"""
+    from .collectors import dart_mix
+    lr = latest_report(conn, code)
+    if not lr:
+        return
+    rc = lr[0]
+    if os.path.exists(dart_mix.path_for(code, rc)) or db.fetched_recently(conn, "dart_mix", rc, 7):
+        return
+    if stats:
+        stats.req("DART 뷰어")
+    try:
+        dart_mix.load(code, rc, allow_fetch=True)
+        db.log_fetch(conn, "dart_mix", rc, code, True, 1)
+    except Exception as e:                 # noqa: BLE001
+        db.log_fetch(conn, "dart_mix", rc, code, False, 0, f"{type(e).__name__}: {e}"[:200])
 
 
 def ensure_share_events(conn, code, stats=None, allow_fetch=True, corp_fn=None):

@@ -1315,6 +1315,64 @@ class T(unittest.TestCase):
         D.c = lambda y, m: None
         self.assertIsNone(fs.nonop(types.SimpleNamespace(D=D, cy=2026))["need_ni"])     # 컨센서스 없으면 비움
 
+    def test_bundle4_capex_rou_wavg(self):
+        """A5: 유형/무형 합계 줄이 없으면 품목별 취득 줄을 더함(나이스정보통신 2025: 표준 ID는 '회원권의 취득' 0원뿐) ·
+        A7: '사용권자산감가상각비 조정' 줄 · A9: XBRL 가중평균 주식 수"""
+        from analyzer.collectors import dart as D
+        from analyzer import value5
+        cf = lambda aid, nm, v: {"sj_div": "CF", "account_id": aid, "account_nm": nm, "thstrm_amount": str(v)}
+        nice = [cf("dart_PurchaseOfFixturesAndFittings", "집기비품의 취득", 3249470924), cf("dart_PurchaseOfMachinery", "기계장치의 취득", 496747750),
+                cf("dart_PurchaseOfOtherIntangibleAssets", "기타의무형자산의 취득", 661700000),
+                cf("-표준계정코드 미사용-", "건설중인자산(유형자산)의 취득", -480910000), cf("-표준계정코드 미사용-", "건설중인자산(무형자산)의 취득", -3371015273),
+                cf("ifrs-full_PurchaseOfIntangibleAssetsClassifiedAsInvestingActivities", "회원권의 취득", 0),
+                cf("dart_PurchaseOfFinancialAssetsAtAmortisedCostClassifiedAsInvestingActivities", "상각후원가측정금융자산의취득", 3660000000),
+                cf("dart_ProceedsFromDisposalOfMachinery", "기계장치의 처분", 1000),
+                cf("dart_AdjustmentsForDepreciationRightofuseAssets", "사용권자산감가상각비 조정", 10483699395)]
+        self.assertEqual(D._val(nice, "acc_capex_ppe", "thstrm_amount"), 3249470924 + 496747750 + 480910000)
+        self.assertEqual(D._val(nice, "acc_capex_int", "thstrm_amount"), 661700000 + 3371015273)
+        self.assertEqual(D._val(nice, "acc_rou_dep", "thstrm_amount"), 10483699395)
+        std = [cf("ifrs-full_PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities", "유형자산의 취득", -500), cf("x", "기계장치의 취득", 100)]
+        self.assertEqual(D._val(std, "acc_capex_ppe", "thstrm_amount"), 500)          # 합계 줄이 있으면 그 줄(품목 줄을 또 더하지 않음)
+        self.assertGreaterEqual(D.PARSER_VERSION, 12)
+        xml = ('<xbrli:context id="c1"><xbrli:entity><xbrli:identifier scheme="x">1</xbrli:identifier></xbrli:entity>'
+               '<xbrli:period><xbrli:startDate>2025-01-01</xbrli:startDate><xbrli:endDate>2025-12-31</xbrli:endDate></xbrli:period></xbrli:context>'
+               '<ifrs-full:WeightedAverageShares contextRef="c1" unitRef="shares" decimals="0">10512345</ifrs-full:WeightedAverageShares>'
+               '<ifrs-full:AdjustedWeightedAverageShares contextRef="c1" unitRef="shares" decimals="0">10600000</ifrs-full:AdjustedWeightedAverageShares>')
+        self.assertEqual(value5.notes_from_xml(xml)[2025]["wavg"], 10512345)
+
+    def test_sales_mix_from_dart_text(self):
+        """N8·A10(2026-12-09): 영업부문 주석 '지역에 대한 공시'(머리 칸이 여러 줄로 묶인 표) · '주요 제품 및 서비스' 표(머리를 <td>로 적고
+        금액 뒤에 비중이 붙은 칸) · 합계가 누적 매출과 다르면 쓰지 않음 · 조정·제거 열은 위 머리 칸으로 가려냄"""
+        from analyzer.collectors import dart_mix as M
+        geo = ("<P>지역에 대한 공시</P><TABLE><TR><TD>당분기</TD><TD>(단위 : 천원)</TD></TR></TABLE>"
+               "<TABLE><THEAD><TR><TH> </TH><TH colspan='5'>지역</TH><TH rowspan='3'>지역 &nbsp;합계</TH></TR>"
+               "<TR><TH> </TH><TH rowspan='2'>대한민국</TH><TH colspan='4'>외국</TH></TR>"
+               "<TR><TH> </TH><TH>중국</TH><TH>아시아(기타)</TH><TH>유럽</TH><TH>기타 국가</TH></TR></THEAD>"
+               "<TBODY><TR><TD>외부고객으로부터의 수익</TD><TD>43,156,443</TD><TD>111,449,798</TD><TD>43,115,203</TD>"
+               "<TD>37,462,838</TD><TD>3,823,963</TD><TD>239,008,245</TD></TR></TBODY></TABLE>")
+        g, why = M.geo_mix(geo, 239008244763.0)
+        self.assertIsNone(why)
+        self.assertEqual([i["name"] for i in g["items"]], ["대한민국", "중국", "아시아(기타)", "유럽", "기타 국가"])
+        self.assertAlmostEqual(g["items"][1]["pct"], 46.63, 1)
+        self.assertIsNone(M.geo_mix(geo, 300e9)[0])                          # 누적 매출과 다르면 안 씀
+        self.assertIsNone(M.geo_mix(geo.replace("(단위 : 천원)", ""), 239008244763.0)[0])   # 단위를 모르면 안 씀
+        adj = ("<P>지역에 대한 공시</P><P>(단위 : 천원)</P><TABLE><THEAD><TR><TH></TH><TH colspan='5'>부문의 합계</TH><TH rowspan='3'>합계</TH></TR>"
+               "<TR><TH></TH><TH colspan='4'>영업부문</TH><TH rowspan='2'>조정및제거</TH></TR>"
+               "<TR><TH></TH><TH>대한민국</TH><TH>베트남</TH><TH>인도네시아</TH><TH>지역 합계</TH></TR></THEAD>"
+               "<TBODY><TR><TD>영업수익</TD><TD>1,021,522,807</TD><TD>135,629</TD><TD>2,148,169</TD><TD>1,023,806,605</TD>"
+               "<TD>(22,196,163)</TD><TD>1,001,610,442</TD></TR></TBODY></TABLE>")
+        g2, why2 = M.geo_mix(adj, 1001610442000.0)
+        self.assertIsNone(why2); self.assertEqual(len(g2["items"]), 3); self.assertIn("내부거래 제거 전", g2["note"])
+        prod = ("<P>2. 주요 제품 및 서비스</P><P>(단위 : 백만원)</P><TABLE><TR><TD>회사</TD><TD>매출유형</TD><TD>품 목</TD><TD>매출액* (비중)</TD></TR>"
+                "<TR><TD>나이스정보통신</TD><TD>용역</TD><TD>VAN, TRS</TD><TD>295,461 (29.5%)</TD></TR>"
+                "<TR><TD>나이스정보통신</TD><TD>전산</TD><TD>PG</TD><TD>559,334 (55.8%)</TD></TR>"
+                "<TR><TD>기타</TD><TD>상품</TD><TD>결제단말기</TD><TD>146,816 (14.7%)</TD></TR>"
+                "<TR><TD colspan='3'>합 계</TD><TD>1,001,611 (100.0%)</TD></TR></TABLE>")
+        p, why3 = M.product_mix(prod, 1001610442000.0)
+        self.assertIsNone(why3)
+        self.assertEqual(p["items"][1]["name"], "나이스정보통신 PG"); self.assertAlmostEqual(p["items"][1]["pct"], 55.84, 1)
+        self.assertIsNone(M.product_mix(prod.replace("146,816", "100,000"), 1001610442000.0)[0])   # 품목 합 ≠ 합계
+
     def test_news_google_429_is_throttle_not_breakage(self):
         """구글 뉴스 HTTP 429 = 일시 차단: 쉬는 동안 요청 안 보냄 · 출처 경보 대신 '일시 차단' 표시 · 3일 넘게 성공이 없으면 그때 경보"""
         import datetime as _dt, io, urllib.error
@@ -2254,7 +2312,7 @@ class T(unittest.TestCase):
                 c = value5.notes_by_year("123456")
                 self.assertEqual(n["c"], 2)
                 self.assertEqual(c, {2025: {"land": 1.0}})                 # 연도는 숫자 그대로
-                self.assertTrue(os.path.exists(os.path.join(d, "cache", "notes_123456.json")))
+                self.assertTrue(os.path.exists(os.path.join(d, "cache", "notes2_123456.json")))
         value5._MEMO.clear()
 
     def test_warm_after_quiet_minute(self):

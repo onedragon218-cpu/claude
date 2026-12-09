@@ -486,6 +486,20 @@ def leverage_lines(c, t):
     op_y = D.eok(ly, "acc_op") if ly else None
     da_y = standards.da_amount(lambda yy, k: D.v(yy, k), ly, standards.wr_ebitda(c.conn, c.code, ly), D.v(ly, "acc_op"))[0] if ly else None
     eb_y = op_y + da_y / 1e8 if op_y is not None and da_y is not None else None
+    # A7(2026-12-09): 순차입금 C는 리스부채를 포함 → EBITDA에도 사용권자산 상각이 들어가야 같은 기준
+    if ly:
+        _, da_note = standards.da_amount(lambda yy, k: D.v(yy, k), ly, standards.wr_ebitda(c.conn, c.code, ly), D.v(ly, "acc_op"))
+        rou = D.eok(ly, "acc_rou_dep")
+        lease = nd["lease"] if nd else None
+        if da_note.startswith("감가상각비 + "):
+            basis = (f"사용권자산 상각 {_n(rou, 1)}억 포함 → 리스를 포함한 순차입금 C와 같은 기준" if rou is not None else
+                     ("사용권자산 상각 줄 없음 — C에 리스부채 " + f"{_n(lease)}억이 들어 있어 배율이 높게 나올 수 있음(원문 현금흐름표 확인)" if lease else
+                      "사용권자산 상각 줄 없음 · 리스부채도 없음 → 기준 차이 없음"))
+        elif da_note.startswith("감가상각비및"):
+            basis = ("합계 줄에 사용권자산 상각이 포함됐는지 원문 확인" + (f"(별도 줄 {_n(rou, 1)}억 있음 — 이 값은 더하지 않음)" if rou is not None else ""))
+        else:
+            basis = da_note
+        L.append(f"- EBITDA 기준({ly}): 상각비 = {da_note} · {basis}")
     icr_t = icr_t.replace("이자보상배율", "현금이자 보상배율(영업이익 ÷ 현금흐름표 이자 지급액)")
     L.append(f"- 연간({ly}): {icr_t} · 순차입금(C) ÷ EBITDA = "
              + (f"{_n(ndC)} ÷ {_n(eb_y)} = {ndC / eb_y:.1f}배" if ndC is not None and eb_y and eb_y > 0 else MISSING))
@@ -759,6 +773,9 @@ def eps_check_lines(c, h):
     imp = (ni - (hy or 0)) * 1e8 / eps
     t += (f"{imp:,.0f}주 vs {ly}년말 유통주식" + (f"(발행 {D.v(ly, 'shares_common'):,.0f} + 우선 − 자사주, {ly} 사업보고서) {sh:,.0f}주({imp / sh - 1:+.1%})"
                                                 if sh else f" {MISSING}(주식 수 자료 없음)"))
+    w = (c.xn.get(ly) or {}).get("wavg")
+    if w:                                   # A9: 회사가 주석에 공시한 가중평균 주식 수(사업보고서 XBRL)
+        t += f" · 공시 가중평균 주식 수 {w:,.0f}주(사업보고서 XBRL 주석) 대비 {imp / w - 1:+.1%}"
     if hy is None and h["has"]:
         t += f" · 주의: 신종자본증권이 있는데 {ly}년 이익분배금을 못 읽어 빼지 못함"
     # A2: 그 뒤 분할·병합이 있으면 이 줄은 바뀌기 전 주당 단위 — 표시하고 바뀐 뒤 값을 함께(비율은 공시 원문)

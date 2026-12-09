@@ -145,9 +145,26 @@ def run(conn, code, P):
             if d > 0.03:
                 lab = "(순이익−신종자본증권 배당)/EPS" if hyb.get(y) else "순이익/EPS"
                 add(2, "EPS-순이익 관계", y, "eps", "WARN", f"{lab}={imp:,.0f}주, 유통주식수 {sh:,.0f}주(차이 {d:.1%}) · {causes(y)}")
+    try:                                     # A9(2026-12-09): 사업보고서 XBRL 주석의 가중평균 주식 수가 있으면 그 값과 비교(기간 중앙값은 없을 때만)
+        from .value5 import notes_by_year
+        wavg = {y: r["wavg"] for y, r in notes_by_year(code).items() if r.get("wavg")}
+    except Exception:          # noqa: BLE001
+        wavg = {}
+    for y, imp in implied.items():
+        if y not in wavg:
+            continue
+        w = wavg[y] / (fac[y][0] if y in fac else 1.0)
+        d = _rel(imp, w)
+        lab = "(순이익−신종자본증권 배당)/EPS" if hyb.get(y) else "순이익/EPS"
+        if d > 0.03 and abs(v(y, "acc_eps_basic")) >= 300:
+            add(2, "EPS-순이익 관계", y, "eps", "WARN", f"{lab}={imp:,.0f}주, 공시 가중평균 주식 수 {w:,.0f}주(사업보고서 XBRL 주석)와 {d:.1%} 차이 · {causes(y)}")
+        else:
+            add(2, "EPS-순이익 관계", y, "eps", "INFO", f"{lab}={imp:,.0f}주 ≈ 공시 가중평균 주식 수 {w:,.0f}주(차이 {d:.1%}, 사업보고서 XBRL 주석)")
     if implied:
         med = statistics.median(implied.values())
         for y, imp in implied.items():
+            if y in wavg:                    # 공시 값과 이미 비교함
+                continue
             d = _rel(imp, med)
             if d > 0.03 and abs(v(y, "acc_eps_basic")) >= 300:   # EPS가 작으면 반올림 오차가 커서 제외
                 later = [e for e in real_issues if int(e[:4]) > y]

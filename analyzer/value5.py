@@ -252,6 +252,9 @@ def _xbrl_facts(xml):
     return out
 
 
+WAVG = re.compile(r"^(WeightedAverageShares|WeightedAverageNumberOf(Outstanding)?(Ordinary|Common)?Shares(Outstanding)?(Basic)?)$")
+
+
 def notes_from_xml(xml):
     """{연도: {'land','bldg','interest','mat1','mat2','mat3','stfin','lease'}} (FY 말·연간 값만)"""
     import datetime as _dt
@@ -294,6 +297,8 @@ def notes_from_xml(xml):
                 r["stfin"] = r.get("stfin", 0) + f["v"]
             elif c == "LeaseLiabilities" and f["instant"]:
                 r.setdefault("lease", f["v"])
+            elif WAVG.search(c) and not f["instant"] and "Diluted" not in c:   # A9(2026-12-09): 기본주당이익 주석의 가중평균 유통보통주식수
+                r.setdefault("wavg", f["v"])
             continue
         # 차입금 만기 분석(1·2·3년차)
         if "MaturityAxis" in dims and DEBT_CONCEPT.search(c) and dimset <= {"MaturityAxis", "ClassesOfFinancialLiabilitiesAxis",
@@ -312,7 +317,7 @@ def notes_from_xml(xml):
 
 def notes_by_year(code):
     files = glob.glob(os.path.join(config.DATA_DIR, "raw", code, "xbrl_*.zip"))
-    return _memo("notes", code, files, lambda: _notes_by_year(files))
+    return _memo("notes2", code, files, lambda: _notes_by_year(files))   # notes2: 가중평균 주식 수(wavg) 추가 — 예전 디스크 저장본은 다시 해석
 
 
 def _notes_by_year(files):

@@ -395,6 +395,44 @@ def _segments(conn, code):
 FIX_TITLE = re.compile(r"^\s*\[(기재|첨부|발행조건)?정정\]\s*")
 
 
+def sales_mix_lines(conn, code):
+    """지역별·제품별 매출(최근 정기보고서 원문 표 · 합계가 누적 매출과 맞을 때만). 없으면 [미수집]과 이유"""
+    from . import factsheet as fs
+    from .pipeline import latest_report
+    from .collectors import dart_mix
+    lr = latest_report(conn, code)
+    miss = "원문 II장 '매출 및 수주상황'·영업부문 주석에서 지역별·제품별 매출을 찾을 것"
+    if not lr:
+        return [f"- 지역별·제품별 매출: {fs.MISSING}(DART 정기보고서 매출 자료 없음) — {miss}"]
+    rc, y, per, rev = lr
+    try:
+        r = dart_mix.read(code, rc, rev, allow_fetch=False)
+    except Exception as e:     # noqa: BLE001
+        r, err = None, f"원문 읽기 실패({type(e).__name__})"
+    else:
+        err = "원문을 아직 받지 않음 — [갱신] 때 받음"
+    when = f"{y} {({'FY': '연간', 'Q1': '1분기', 'H1': '반기', 'Q3': '3분기 누적'})[per]}"
+    if r is None:
+        return [f"- 지역별·제품별 매출: {fs.MISSING}({err}) — {miss}"]
+    L = []
+    if r["geo"]:
+        g = r["geo"]
+        L.append(f"- 지역별 매출({when}, 연결 · DART 원문 영업부문 주석 '지역에 대한 공시' · 접수번호 {rc}): "
+                 + ", ".join(f"{i['name']} {i['pct']:.1f}%({i['value'] / 1e8:,.1f}억)" for i in sorted(g["items"], key=lambda i: -i["value"]))
+                 + (f" · {g['note']}" if g.get("note") else ""))
+    else:
+        L.append(f"- 지역별 매출: {fs.MISSING}({r['geo_why']}) — 원문 영업부문 주석·II장을 찾을 것")
+    if r["prod"]:
+        it = sorted(r["prod"]["items"], key=lambda i: -i["value"])
+        top, rest = it[:8], it[8:]
+        L.append(f"- 제품별 매출({when}, 연결 · DART 원문 II장 '주요 제품 및 서비스' 표 · 접수번호 {rc}): "
+                 + ", ".join(f"{i['name']} {i['pct']:.1f}%" for i in top)
+                 + (f", 나머지 {len(rest)}개 합 {sum(i['pct'] for i in rest):.1f}%" if rest else ""))
+    else:
+        L.append(f"- 제품별 매출: {fs.MISSING}({r['prod_why']}) — 원문 II장 '주요 제품 및 서비스'를 찾을 것")
+    return L
+
+
 TYPE_MIX = {"제품", "상품", "서비스", "용역", "기타", "임대", "공사", "수수료", "제품매출", "상품매출", "기타매출", "용역매출"}
 
 
@@ -864,6 +902,7 @@ QUESTION_TEMPLATE = """───── 핵심 질문 만들기 시작 ───�
 
 ## 입력 자료 (앱이 채움 · 없는 칸은 [미수집])
 - 매출 구성: {seg}
+{mix}
 - 부문별 영업이익: [미수집] → 사업보고서·분기보고서 원문에서 찾되, 못 찾으면 [미확인]
 - 최근 분기 실적(연결, 억원): {qtr}
 - 컨센서스 2년치(증권사 평균 원래 값, 억원):
@@ -968,9 +1007,10 @@ def question_inputs(conn, code, P, today, d=None):
     lv = peerrank._levels(ind)
     ind_label = lv[1][1] if len(lv) > 1 else (lv[0][1] if lv else "업종코드 없음")
     seg = _segments(conn, code)
+    mix = sales_mix_lines(conn, code)
     if seg_is_type_mix(conn, code):
-        seg += f" — 매출 유형(제품/상품/서비스) 구분이라 질문 재료로 부족: 지역별·제품별 매출 {fs.MISSING} — 원문 II장 지역별·제품별 매출을 찾을 것"
-    return {"seg": (fs.MISSING + seg) if seg.startswith("(") else seg, "qtr": q, "cons": "\n".join(cons),
+        seg += " — 매출 유형(제품/상품/서비스) 구분이라 질문 재료로 부족: 아래 지역별·제품별 매출을 쓸 것"
+    return {"seg": (fs.MISSING + seg) if seg.startswith("(") else seg, "mix": "\n".join(mix), "qtr": q, "cons": "\n".join(cons),
             "disc": "\n".join("  " + x for x in _disclosures(conn, code, (today - dt.timedelta(days=183)).isoformat())),
             "ind": f"{ind_label} (업종코드 {ind or '–'})",
             "events": "\n".join("  " + e for e in ((d or {}).get("x", {}).get("events") if d else fs.confirmed_events(conn, code, today))
@@ -1225,7 +1265,7 @@ def build_v43(conn, code, P, tab="P", why="", today=None):
     sw = short_why(why)
     date = today.isoformat()
     qblock = ["───── 핵심 질문 입력 (B절용 · 앱이 채움 · 없는 칸은 [미수집]) ─────",
-              f"- 매출 구성: {qi['seg']}",
+              f"- 매출 구성: {qi['seg']}", qi["mix"],
               "- 부문별 영업이익: [미수집] → 사업보고서·분기보고서 원문에서 찾되, 못 찾으면 [미확인]",
               f"- 최근 분기 실적(연결, 억원): {qi['qtr']}",
               "- 컨센서스·공시 제목·확정 사건·업종: 자료 1에 있음(같은 값을 다시 적지 않음)",
