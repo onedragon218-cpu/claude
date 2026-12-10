@@ -231,7 +231,7 @@ code{background:var(--surface-2);padding:1px 5px;border-radius:4px;font-size:12.
     <div class="row"><button id="audit-run">전수 점검 실행</button> <button id="audit-copy">결과 복사</button> <span class="muted" id="audit-msg"></span></div>
     <p class="muted" style="margin:6px 0">등급: <b>오류</b> = 앱이 원본이나 자기 계산식과 다른 값을 들고 있음(앱이 고칠 것) · <b>확인</b> = 원본끼리·출처끼리 안 맞음(사람이 확인) · <b>참고</b> = 판정에 영향 줄 수 있는 상태. [결과 복사]로 붙여 보내 주시면 유형별로 고칩니다.</p>
     <div class="tablewrap"><table id="audit-table"></table></div><div id="audit-detail"></div></div>
-  <div class="card"><h2>출처 상태 <span class="muted" style="font-size:14px;font-weight:400">출처가 조용히 고장 나면 바로 알기 위한 표</span></h2><div class="tablewrap"><table id="b-src"></table></div><p class="muted" id="b-srcnote" style="margin:6px 0 0"></p></div>
+  <div class="card"><h2>출처 상태 <span class="muted" style="font-size:14px;font-weight:400">출처가 조용히 고장 나면 바로 알기 위한 표</span></h2><div class="tablewrap"><table id="b-src"></table></div><p class="muted" id="b-srcnote" style="margin:6px 0 0"></p><p style="margin:6px 0 0"><button id="b-canary" title="삼성전자로 출처마다 지금 다시 받아 봅니다(1분쯤 걸림)">시험 수집 지금 다시</button> <span class="muted" id="b-canarymsg"></span></p></div>
   <div class="card"><h2>화면 불러오기 시간</h2><p class="muted" id="b-perf"></p></div>
   <div class="card"><h2>최근 수집 기록</h2><p class="muted">같은 자료를 다시 요청하지 않았는지 이 기록으로 확인할 수 있습니다. 실패한 출처는 [다시 받기]로 기다리는 기간(뉴스 3일 등)을 무시하고 지금 다시 받을 수 있습니다(기록은 지우지 않고 새 줄이 위에 생김).</p>
     <div class="row" style="gap:8px;align-items:center;margin-bottom:6px"><button id="b-refall" style="display:none"></button><span class="muted" id="b-refmsg"></span></div>
@@ -2929,6 +2929,12 @@ async function bRefetch(sources){
     setTimeout(()=>location.reload(), 3000);
   } catch(e){ $('#b-refmsg').textContent = '실패: ' + e.message; document.querySelectorAll('.b-ref,#b-refall').forEach(b=>b.disabled=false); } }
 
+document.addEventListener('click', async e => { if (!e.target.closest('#b-canary')) return;
+  const b = $('#b-canary'); b.disabled = true; $('#b-canarymsg').textContent = '시험 수집 중…(1분쯤)';
+  try { const r = await fetch('/api/canary', {method:'POST'}); const j = await r.json(); if (j.error) throw new Error(j.error);
+    $('#b-canarymsg').innerHTML = Object.entries(j.result||{}).map(([k,v])=>`${esc(k)} ${v?'<b style="color:var(--good)">정상</b>':'<b style="color:var(--bad)">실패</b>'}`).join(' · ') + ' — 3초 뒤 화면을 새로 읽습니다';
+    setTimeout(()=>location.reload(), 3000); }
+  catch(err){ $('#b-canarymsg').textContent = '실패: ' + err.message; b.disabled = false; } });
 function renderSources(){
   const S = D.sources; if (!S || S.error){ return; }
   const A = S.alarms||[];

@@ -173,7 +173,8 @@ def status(conn, now=None):
                                   if okn and not badn else
                                   f"같은 시각 다른 출처도 실패({', '.join(badn[:4])}) → 이 PC·공유기 쪽(백신 HTTPS 검사, 공유기 점검, 공용 와이파이 로그인 화면) 가능성"
                                   if badn else "같은 시각에 다른 출처 기록이 없어 어느 쪽인지 가리지 못함")
-                               + " · 시험 수집은 2시간 뒤 다시 하므로 다음 결과로 일시적인지 확인")
+                               + " · 브라우저로 그 사이트를 열어 인증서가 정상(공인 인증기관 발급)이면, Windows가 그 인증기관의 최상위 인증서를 아직 내려받지 않아 "
+                               "파이썬만 못 믿었을 수 있음(브라우저로 한 번 열면 Windows가 내려받음) → B탭 '시험 수집 지금 다시'로 확인")
     for row in rows:
         row.pop("_recs", None)
     bad = [r for r in rows if r["alarm"]]

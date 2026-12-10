@@ -363,6 +363,18 @@ class H(BaseHTTPRequestHandler):
             with screener.LOCK:
                 job = dict(screener.JOB)
             return self._send(200, json.dumps({"started": started, "job": job}, ensure_ascii=False), "application/json")
+        if u.path == "/api/canary":
+            # B탭 '시험 수집 지금 다시'(2026-12-10): 출처 시험 수집을 바로 다시(조회만 · PC에서만)
+            from . import lan, sourcehealth
+            if not lan.is_local(self.client_address[0]):
+                return self._send(403, json.dumps({"error": "PC에서만 할 수 있습니다"}, ensure_ascii=False), "application/json")
+            conn = db.connect()
+            try:
+                res = sourcehealth.run_canary(conn, force=True)
+                conn.commit()
+            finally:
+                conn.close()
+            return self._send(200, json.dumps({"result": res}, ensure_ascii=False), "application/json")
         if u.path == "/api/universe/add":
             from . import universe
             n = int(self.headers.get("Content-Length") or 0)
