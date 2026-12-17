@@ -1559,6 +1559,26 @@ class T(unittest.TestCase):
         finally:
             config.DATA_DIR = old
 
+    def test_market_priority_skips_krx_when_datagokr_ok(self):
+        """우선순위(2026-12-18 사용자 원칙): 공공데이터포털이 정상으로 받는 동안 거래소 Open API는 부르지 않음(중복 호출 없음)"""
+        import datetime as dt
+        from unittest import mock
+        from analyzer import market
+        old = config.DATA_DIR
+        config.DATA_DIR = tempfile.mkdtemp()
+        try:
+            market.save({"ecos_at": "2026-12-18 09:00:00", "ecos_keys": sorted(market.SERIES), "ecos": {k: {} for k in market.SERIES},
+                         "fg_at": "2026-12-18 09:00:00", "dg_daily": {"2026-12-16": {"close": 1.0}}, "dg_at": "2026-12-18 14:00:00"})
+            def boom(*a, **k):
+                raise AssertionError("거래소 Open API 호출됨")
+            with mock.patch.object(market, "krx_api_key", lambda: "k"), mock.patch.object(market, "datagokr_key", lambda: "g"), \
+                    mock.patch.object(market, "krx_api_day", boom):
+                r = market.refresh(None, now=dt.datetime(2026, 12, 18, 15, 0))
+                self.assertNotIn("krx_api", r)
+                self.assertIn("쉬는 중", market._krx_status(market.load())["note"])
+        finally:
+            config.DATA_DIR = old
+
     def test_market_krx_open_api_end(self):
         """거래소 공지: Open API는 2027-01-29까지 → 그 뒤엔 부르지 않고 '종료'로 표시"""
         import datetime as dt

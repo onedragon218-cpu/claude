@@ -221,7 +221,7 @@ def refresh(conn=None, force=False, now=None):
         d["krx_api"] = {**(d.get("krx_api") or {}), "error": None, "ended": True,
                         "note": f"한국거래소 Open API 서비스 종료({KRX_API_END}) — 부르지 않음(지수 종가는 ECOS·FnGuide로 대신)"}
         res["krx_api"] = "종료"
-    elif xkey and (force or ((d.get("krx_api") or {}).get("at", "")[:10] != today and not recent("krx_try"))):
+    elif xkey and not (datagokr_key() and d.get("dg_daily") and not d.get("dg_note")) and (force or ((d.get("krx_api") or {}).get("at", "")[:10] != today and not recent("krx_try"))):
         d["krx_try"] = now.isoformat(" ", "seconds")
         try:
             res["krx_api"] = refresh_krx_api(d, xkey, now)
@@ -839,6 +839,8 @@ def headline(rs, asof):
 
 
 def _krx_status(d):
+    if krx_api_key() and datagokr_key() and d.get("dg_daily") and not d.get("dg_note"):
+        return {"note": "쉬는 중 — 공공데이터포털이 받는 동안은 부르지 않음(우선순위: 공공데이터포털 → 거래소 Open API)", "end": KRX_API_END}
     if not krx_api_key():
         return {"note": "한국거래소 Open API 키 없음(설치할 때나 '재무분석 인증키 설정'에서 넣을 수 있음)"}
     st = d.get("krx_api") or {"note": "키 있음 · 아직 받기 전(하루 한 번 배경에서 받음, [지금 다시 받기]로 바로)"}
