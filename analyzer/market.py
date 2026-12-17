@@ -256,13 +256,20 @@ class KrxApiError(Exception):
     pass
 
 
-def krx_api_day(key, day):
-    """하루치 코스피 시리즈 → 줄 목록(휴장일은 빈 목록). 인증 실패는 KrxApiError(키 값은 메시지에 넣지 않음)"""
+_KRX_MODE = {"m": None}      # 성공한 요청 방식을 기억("get"/"post")
+
+
+def _krx_call(key, day, mode):
+    """한 번 요청. mode get: 주소에 ?basDd=, post: 명세서 요청 예시처럼 JSON 본문 {"basDd": ...}. 실패는 (코드, 거래소 이유) 예외"""
     import urllib.error
-    req = urllib.request.Request(KRX_URL.format(day=day), headers={"AUTH_KEY": key, "User-Agent": UA})
+    if mode == "post":
+        req = urllib.request.Request(KRX_URL.split("?")[0], data=json.dumps({"basDd": day}).encode(), method="POST",
+                                     headers={"AUTH_KEY": key, "User-Agent": UA, "Content-Type": "application/json"})
+    else:
+        req = urllib.request.Request(KRX_URL.format(day=day), headers={"AUTH_KEY": key, "User-Agent": UA})
     try:
         with urllib.request.urlopen(req, timeout=30) as r:
-            d = json.loads(r.read().decode("utf-8", "replace"))
+            return json.loads(r.read().decode("utf-8", "replace"))
     except urllib.error.HTTPError as e:
         msg = ""
         try:      # 거래소가 돌려준 이유(respMsg 등)를 그대로 — 키 값은 응답에 없음
@@ -271,10 +278,28 @@ def krx_api_day(key, day):
             msg = str(j.get("respMsg") or j.get("message") or body).strip()[:120]
         except Exception:      # noqa: BLE001
             pass
-        if e.code in (401, 403):
-            raise KrxApiError(f"인증 실패({e.code}) — 키가 맞지 않거나 'KOSPI 시리즈 일별시세정보' 이용 신청이 아직 승인되지 않음"
-                              + (f" · 거래소 응답: {msg}" if msg else "")) from None
-        raise KrxApiError(f"HTTP {e.code}") from None
+        e.krx_msg = msg
+        raise
+
+
+def krx_api_day(key, day):
+    """하루치 코스피 시리즈 → 줄 목록(휴장일은 빈 목록). 인증 실패는 KrxApiError(키 값은 메시지에 넣지 않음).
+    주소 방식(GET)이 401이면 명세서 예시대로 JSON 본문(POST)으로 한 번 더(2026-12-17: 사이트 샘플 테스트는 되는데 앱은 401)"""
+    import urllib.error
+    modes = [_KRX_MODE["m"]] if _KRX_MODE["m"] else ["get", "post"]
+    tried = []
+    for mode in modes:
+        try:
+            d = _krx_call(key, day, mode)
+            _KRX_MODE["m"] = mode
+            break
+        except urllib.error.HTTPError as e:
+            tried.append(f"{mode.upper()} {e.code}" + (f" {e.krx_msg}" if getattr(e, "krx_msg", "") else ""))
+            if e.code not in (401, 403) or mode == modes[-1]:
+                why = " · 거래소 응답: " + " / ".join(tried)
+                if e.code in (401, 403):
+                    raise KrxApiError(f"인증 실패({e.code}) — 키가 맞지 않거나 'KOSPI 시리즈 일별시세정보' 이용 신청이 아직 승인되지 않음{why}") from None
+                raise KrxApiError(f"HTTP {e.code}{why}") from None
     if not isinstance(d, dict) or "OutBlock_1" not in d:
         raise KrxApiError("응답 형식이 예상과 다름: " + str(d)[:120])
     return d.get("OutBlock_1") or []

@@ -29,7 +29,11 @@ function Test-Krx([string]$v) {
     # 코스피 지수 일별 자료를 하루치만 요청해 키와 이용 신청 상태를 보고, 받은 항목 이름(PER·PBR 있는지)을 보여 준다. 키 값은 내지 않는다.
     try {
         $d = (Get-Date).AddDays(-7); while ($d.DayOfWeek -in 'Saturday', 'Sunday') { $d = $d.AddDays(-1) }
-        $r = Invoke-RestMethod -Uri "https://data-dbg.krx.co.kr/svc/apis/idx/kospi_dd_trd?basDd=$($d.ToString('yyyyMMdd'))" -Headers @{ AUTH_KEY = $v } -TimeoutSec 20
+        $u = 'https://data-dbg.krx.co.kr/svc/apis/idx/kospi_dd_trd'; $dd = $d.ToString('yyyyMMdd')
+        try { $r = Invoke-RestMethod -Uri "$($u)?basDd=$dd" -Headers @{ AUTH_KEY = $v } -TimeoutSec 20 }
+        catch {   # 주소 방식이 거절되면 명세서 예시대로 JSON 본문으로 한 번 더(앱과 같은 순서)
+            $r = Invoke-RestMethod -Uri $u -Method Post -Headers @{ AUTH_KEY = $v } -ContentType 'application/json' -Body (@{ basDd = $dd } | ConvertTo-Json) -TimeoutSec 20
+        }
         $rows = @($r.OutBlock_1)
         if ($rows.Count -gt 0) {
             $f = @($rows[0].PSObject.Properties.Name)
