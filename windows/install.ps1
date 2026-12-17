@@ -120,6 +120,18 @@ if ($xk) {
     Write-Host "      저장: $kxFile" -ForegroundColor Green
 }
 
+# 2-4) 공공데이터포털 인증키(선택, 2026-12-18). 있으면 시장 온도에 코스피 일별 종가·거래대금·시가총액(금융위원회_지수시세정보)을 매일 받아
+#      '오늘 기준' 한 줄과 지금 PBR을 계산한다. 저장 위치: %APPDATA%\corp-analyzer\datagokr_key.txt
+#      발급: data.go.kr 로그인 → '금융위원회_지수시세정보' 활용신청 → 마이페이지 일반 인증키(Encoding·Decoding 아무거나)
+$dgFile = Join-Path $keyDir 'datagokr_key.txt'
+if (Test-Path $dgFile) { Write-Host '      저장된 공공데이터포털 인증키가 있습니다.' }
+$gk = Read-Secret '      (선택) 공공데이터포털 인증키 - 시장 온도 코스피 일별 자료용 (입력은 *로 보임, 없으면 그냥 Enter)'
+if ($gk) {
+    Save-Secret $dgFile $gk
+    $gk = $null
+    Write-Host "      저장: $dgFile" -ForegroundColor Green
+}
+
 Repair-Secrets      # 인증키·태블릿 인증서 파일 권한 바로잡기(예전 버전에서 잠겨 못 읽던 경우)
 # 예전 설치 기록은 이번 설치가 시작될 때 새 기록으로 덮어써졌다(키 입력은 이제 기록에 남지 않음)
 
@@ -197,7 +209,7 @@ foreach ($d in $desks) {
 foreach ($d in $desks) {      # 인증키 넣기·바꾸기 바로가기(바탕화면)
     $f = Join-Path $d '재무분석 인증키 설정.lnk'
     try {
-        New-Lnk $f (Join-Path $PSScriptRoot 'keys.bat') 'DART·ECOS·네이버·한국거래소 인증키 넣기·바꾸기(입력은 *로 보임)'
+        New-Lnk $f (Join-Path $PSScriptRoot 'keys.bat') 'DART·ECOS·네이버·한국거래소·공공데이터포털 인증키 넣기·바꾸기(입력은 *로 보임)'
         if (Test-Path $f) { Write-Host "  [만듦] $f" -ForegroundColor Green }
     } catch { Write-Host "  [실패] $f : $($_.Exception.Message)" -ForegroundColor Yellow }
 }
@@ -206,7 +218,7 @@ try {
     New-Item -ItemType Directory -Force -Path $sm | Out-Null
     New-Lnk (Join-Path $sm '재무분석 태블릿 접속 설정.lnk') $lanBat '같은 와이파이 태블릿에서 화면 보기 켜기·끄기'
     New-Lnk (Join-Path $sm '재무분석 열기.lnk') (Join-Path $PSScriptRoot 'open.bat') '재무분석 화면 열기'
-    New-Lnk (Join-Path $sm '재무분석 인증키 설정.lnk') (Join-Path $PSScriptRoot 'keys.bat') 'DART·ECOS·네이버·한국거래소 인증키 넣기·바꾸기(입력은 *로 보임)'
+    New-Lnk (Join-Path $sm '재무분석 인증키 설정.lnk') (Join-Path $PSScriptRoot 'keys.bat') 'DART·ECOS·네이버·한국거래소·공공데이터포털 인증키 넣기·바꾸기(입력은 *로 보임)'
     Write-Host "  [만듦] 시작 메뉴 → 재무분석 폴더" -ForegroundColor Green
 } catch { Write-Host "  [실패] 시작 메뉴: $($_.Exception.Message)" -ForegroundColor Yellow }
 foreach ($n in @('재무분석 열기.bat', '재무분석 지금 갱신.bat')) {

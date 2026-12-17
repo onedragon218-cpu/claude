@@ -9,6 +9,7 @@ $Keys = [ordered]@{
     '2' = @{ name = '한국은행 ECOS 인증키(국고채 금리)'; file = 'ecos_api_key.txt' }
     '3' = @{ name = '네이버 뉴스 API(Client ID·Secret)'; file = 'naver_api_key.txt' }
     '4' = @{ name = '한국거래소 Open API 인증키(시장 온도)'; file = 'krx_api_key.txt' }
+    '5' = @{ name = '공공데이터포털 인증키(시장 온도 일별)'; file = 'datagokr_key.txt' }
 }
 function Show-State {
     foreach ($k in $Keys.Keys) {
@@ -51,6 +52,32 @@ function Test-Krx([string]$v) {
         return '한국거래소 접속 확인 실패(인터넷 연결 확인). 일단 저장합니다'
     }
 }
+function Test-DataGoKr([string]$v) {
+    # 금융위원회_지수시세정보에서 코스피 최근 10일을 요청해 키·활용신청 상태를 본다. 주소에 키가 들어가므로 오류 문구에 주소를 내지 않는다.
+    $k = if ($v -match '%') { $v } else { [uri]::EscapeDataString($v) }     # Encoding 키(%포함)는 그대로, Decoding 키는 인코딩
+    $b = (Get-Date).AddDays(-10).ToString('yyyyMMdd')
+    $u = "https://apis.data.go.kr/1160100/GetMarketIndexInfoService_V3/getStockMarketIndex_V3?serviceKey=$k&resultType=json&numOfRows=20&pageNo=1&idxNm=$([uri]::EscapeDataString('코스피'))&beginBasDt=$b"
+    try {
+        $raw = Invoke-WebRequest -Uri $u -UseBasicParsing -TimeoutSec 20
+        $t = "$($raw.Content)"
+        if ($t.TrimStart().StartsWith('<')) {
+            $m = [regex]::Match($t, '<(?:returnAuthMsg|resultMsg)>([^<]*)<'); return "공공데이터포털 응답: $($m.Groups[1].Value)"
+        }
+        $j = $t | ConvertFrom-Json
+        $hd = $j.response.header
+        if ($hd.resultCode -ne '00') { return "공공데이터포털 응답: $($hd.resultCode) $($hd.resultMsg)" }
+        $it = @($j.response.body.items.item)
+        if ($it.Count -gt 0) { $l = $it | Sort-Object basDt | Select-Object -Last 1; return "확인 완료(코스피 $($it.Count)일 · 최근 $($l.basDt) 종가 $($l.clpr))" }
+        return '응답은 왔지만 자료가 비었습니다(활용신청 승인 직후면 1~2시간 뒤 다시)'
+    } catch {
+        $code = 0; try { $code = [int]$_.Exception.Response.StatusCode } catch {}
+        if ($code -eq 401) { return '인증 실패(401 Unauthorized): 키가 맞지 않습니다(마이페이지 → 일반 인증키를 다시 복사)' }
+        if ($code -eq 403) { return "거절(403 Forbidden): '금융위원회_지수시세정보' 활용신청이 확인되지 않습니다" }
+        if ($code -eq 429) { return '일일 호출 허용량 초과 — 내일 다시' }
+        if ($code -gt 0) { return "공공데이터포털 응답 오류($code)" }
+        return '공공데이터포털 접속 확인 실패(인터넷 연결 확인). 일단 저장합니다'
+    }
+}
 function Test-Dart([string]$v) {
     try {
         $r = Invoke-RestMethod -Uri "https://opendart.fss.or.kr/api/company.json?crtfc_key=$v&corp_code=01060744" -TimeoutSec 20
@@ -82,13 +109,18 @@ Clear-OldInstallLog
 while ($true) {
     Write-Host ''
     Show-State
-    Write-Host '  고르기: 1~4 = 넣기·바꾸기, d1~d4 = 지우기, t3 = 저장된 네이버 키 확인만, t4 = 저장된 한국거래소 키 확인만, Enter = 닫기'
+    Write-Host '  고르기: 1~5 = 넣기·바꾸기, d1~d5 = 지우기, t3·t4·t5 = 저장된 네이버·한국거래소·공공데이터포털 키 확인만, Enter = 닫기'
     $c = "$(Read-Host '번호')".Trim()
     if (-not $c) { break }
     if ($c -eq 't4') {
         $kf = Join-Path $KeyDir 'krx_api_key.txt'
         if (-not (Test-Path $kf)) { Write-Host '  저장된 한국거래소 키가 없습니다.' -ForegroundColor Yellow; continue }
         Write-Host "  한국거래소 키 확인: $(Test-Krx "$(Get-Content $kf -Raw)".Trim())"; continue
+    }
+    if ($c -eq 't5') {
+        $gf = Join-Path $KeyDir 'datagokr_key.txt'
+        if (-not (Test-Path $gf)) { Write-Host '  저장된 공공데이터포털 키가 없습니다.' -ForegroundColor Yellow; continue }
+        Write-Host "  공공데이터포털 키 확인: $(Test-DataGoKr "$(Get-Content $gf -Raw)".Trim())"; continue
     }
     if ($c -eq 't3') {
         $nf = Join-Path $KeyDir 'naver_api_key.txt'
@@ -115,7 +147,7 @@ while ($true) {
     $v = Read-Secret "  $($Keys[$id].name)를 붙여 넣으세요(Ctrl+V 또는 마우스 오른쪽 클릭, 입력은 *로 보임)"
     if (-not $v) { Write-Host '  비어 있어 바꾸지 않았습니다.'; continue }
     if ($v -match '\s') { Write-Host '  키 중간에 빈칸이 있습니다. 다시 복사해 넣어 주세요.' -ForegroundColor Yellow; continue }
-    $msg = if ($id -eq '1') { Test-Dart $v } elseif ($id -eq '4') { Test-Krx $v } else { Test-Ecos $v }
+    $msg = if ($id -eq '1') { Test-Dart $v } elseif ($id -eq '4') { Test-Krx $v } elseif ($id -eq '5') { Test-DataGoKr $v } else { Test-Ecos $v }
     Save-Secret $f $v; $v = $null
     Write-Host "  저장했습니다 · $msg" -ForegroundColor Green
 }

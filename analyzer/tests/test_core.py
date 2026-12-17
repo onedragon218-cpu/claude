@@ -1487,6 +1487,78 @@ class T(unittest.TestCase):
         self.assertTrue(L[0].startswith("- 코스피 2026-10 월말"))
         self.assertLessEqual(len(L), 10)
 
+    def test_market_datagokr(self):
+        """공공데이터포털(금융위원회_지수시세정보, 2026-12-18): 받기·키 인코딩·월말 검산·오늘 기준·지금 PBR, 어긋나면 일별 값 안 씀"""
+        import datetime as dt, io, json as _j
+        from unittest import mock
+        from analyzer import market, rates
+        old = config.DATA_DIR
+        config.DATA_DIR = tempfile.mkdtemp()
+        try:
+            months, m = [], "200501"
+            while m <= "202610":
+                months.append(m); m = market._add_months(m, 1)
+            close = {m: 1000 + i * 10 for i, m in enumerate(months)}          # 2026-10 = 3610
+            close["202606"] = 4000                                            # 5년 최고
+            cap = {m: close[m] * 1e6 for m in months}                          # 천원
+            e = {"close": close, "cap": cap, "tval": {m: cap[m] * 0.1 for m in months},
+                 "per": {m: 10.0 for m in months}, "dy": {m: 1.5 for m in months}, "rate": {m: 3.0 for m in months}}
+            def dgrows(c1030):
+                rows = []
+                for day, c in (("20261030", c1030), ("20261130", 3500.0), ("20261201", 3400.0), ("20261216", 3200.0)):
+                    rows.append({"basDt": day, "idxNm": "코스피", "clpr": str(c), "trPrc": "100000000000", "lstgMrktTotAmt": str(c * 1e9)})
+                rows.append({"basDt": "20261216", "idxNm": "코스피 200", "clpr": "999"})
+                return rows
+            base = {"ecos": e, "ecos_at": "2026-12-18 14:00:00", "ecos_keys": sorted(market.SERIES), "fg_at": "2026-12-18 14:00:00",
+                    "fg_years": {"2025": {"pbr": 1.3, "equity": 1.0}}}
+            seen = {}
+            class R:
+                def __init__(s, b): s.b = b
+                def read(s): return s.b
+                def __enter__(s): return s
+                def __exit__(s, *a): return False
+            def fake_open(req, timeout=0):
+                seen["url"] = req.full_url
+                body = {"response": {"header": {"resultCode": "00", "resultMsg": "NORMAL SERVICE."},
+                                     "body": {"items": {"item": dgrows(3610.0)}}}}
+                return R(_j.dumps(body).encode())
+            market.save(dict(base))
+            with mock.patch.object(market, "datagokr_key", lambda: "ab+c/d=="), mock.patch.object(market, "krx_api_key", lambda: None), \
+                    mock.patch.object(market.urllib.request, "urlopen", fake_open):
+                r = market.refresh(None, now=dt.datetime(2026, 12, 18, 14, 0))
+                self.assertIn("serviceKey=ab%2Bc%2Fd%3D%3D&", seen["url"])       # Decoding 키는 인코딩
+                self.assertIn("idxNm=%EC%BD%94%EC%8A%A4%ED%94%BC", seen["url"])
+                self.assertTrue(r["datagokr"].startswith("성공 4일"), r)
+                s = market.summary()
+            t = s["today"]
+            self.assertTrue(t["ok"], t); self.assertIn("검산 맞음", t["check"])
+            self.assertAlmostEqual(t["dd5y"]["value"], (3200 / 4000 - 1) * 100, places=2)
+            self.assertAlmostEqual(t["ret12"]["value"], (3200 / close["202512"] - 1) * 100, places=2)
+            self.assertEqual(t["last_turn"]["month"], "2026-11")                 # ECOS(10월) 뒤 다 끝난 달
+            self.assertEqual(t["mtd_turn"]["days"], 2)
+            self.assertEqual(s["pbr"]["b"]["asof"], "2026-12-16")
+            self.assertAlmostEqual(s["pbr"]["b"]["value"], round(1.3 * 3200 / close["202512"], 3))
+            self.assertIsNone(s["datagokr"]["error"])
+            lines = "\n".join(market.prompt_lines())
+            self.assertIn("오늘 기준(2026-12-16", lines)
+            # 월말 종가가 ECOS와 1% 어긋나면 일별 값을 쓰지 않음
+            d = market.load(); d["dg_daily"]["2026-10-30"]["close"] = 3610 * 1.01; market.save(d)
+            s = market.summary()
+            self.assertFalse(s["today"]["ok"]); self.assertIn("검산 어긋남", s["today"]["why"])
+            self.assertNotEqual((s["pbr"].get("b") or {}).get("asof"), "2026-12-16")
+            # 인증 오류(XML) — 메시지에 키·주소가 섞이지 않음
+            def xml_open(req, timeout=0):
+                return R(b"<OpenAPI_ServiceResponse><cmmMsgHeader><returnAuthMsg>SERVICE_KEY_IS_NOT_REGISTERED_ERROR</returnAuthMsg></cmmMsgHeader></OpenAPI_ServiceResponse>")
+            with mock.patch.object(market.urllib.request, "urlopen", xml_open):
+                with self.assertRaises(market.DgError) as cm:
+                    market.dg_fetch("SECRETKEY", "20261001")
+            self.assertIn("SERVICE_KEY_IS_NOT_REGISTERED_ERROR", str(cm.exception)); self.assertNotIn("SECRETKEY", str(cm.exception))
+            with mock.patch.object(market.urllib.request, "urlopen", fake_open):
+                market.dg_fetch("a%2Bb", "20261001")
+            self.assertIn("serviceKey=a%2Bb&", seen["url"])                     # Encoding 키는 그대로
+        finally:
+            config.DATA_DIR = old
+
     def test_market_krx_open_api_end(self):
         """거래소 공지: Open API는 2027-01-29까지 → 그 뒤엔 부르지 않고 '종료'로 표시"""
         import datetime as dt

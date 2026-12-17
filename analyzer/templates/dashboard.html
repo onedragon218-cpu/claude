@@ -2950,9 +2950,13 @@ function renderMarket(M){
   const pbrTxt = [P.b, P.a].filter(Boolean).map(x=>`<b>${f2(x.value)}배</b> <span class="muted">(${esc(x.asof)} · 계산: ${esc(x.formula)})</span>`).join('<br>');
   const KAs = M.krx_api||{};
     const kaBad = !!KAs.error;
-  const stLine = `<div style="font-size:12.5px;margin-top:6px">자료 상태: ECOS ${M.ecos_at?'<span style="color:var(--good)">받음</span> '+esc(String(M.ecos_at).slice(5,16)):'<span style="color:var(--bad)">'+esc(M.ecos_note||M.why||'못 받음')+'</span>'}` +
+  const stLine0 = `<div style="font-size:12.5px;margin-top:6px">자료 상태: ECOS ${M.ecos_at?'<span style="color:var(--good)">받음</span> '+esc(String(M.ecos_at).slice(5,16)):'<span style="color:var(--bad)">'+esc(M.ecos_note||M.why||'못 받음')+'</span>'}` +
     ` · FnGuide ${M.fg_at&&!M.fg_note?'<span style="color:var(--good)">받음</span> '+esc(String(M.fg_at).slice(5,16)):'<span style="color:var(--bad)">'+esc(M.fg_note||'못 받음')+'</span>'}` +
     ` · 한국거래소 Open API <span style="color:${kaBad?'var(--bad)':KAs.at?'var(--good)':'var(--text-secondary)'}">${esc(kaBad?KAs.error.replace(/^실패: KrxApiError: /,'실패: ')+(KAs.error_at?` (${String(KAs.error_at).slice(5,16)} 시도 · 승인 뒤라면 [지금 다시 받기])`:'')+(KAs.end&&!KAs.ended?` · ${KAs.end}에 서비스 종료 예정(거래소 공지)`:''):(KAs.at?'받음 '+String(KAs.at).slice(5,16)+' · '+(KAs.note||''):(KAs.note||'–')))}</span></div>`;
+  const DG = M.datagokr||{};
+  const dgSeg = ` · 공공데이터포털 <span style="color:${DG.error?'var(--bad)':DG.at?'var(--good)':'var(--text-secondary)'}">${esc(DG.error?DG.error.replace(/^실패: DgError: /,'실패: ')+(DG.error_at?` (${String(DG.error_at).slice(5,16)} 시도)`:''):(DG.at?'받음 '+String(DG.at).slice(5,16)+(DG.last_day?` · 최근 ${DG.last_day}`:''):(DG.note||'–')))}</span>` +
+    (DG.check?` <span class="muted" style="font-size:11.5px">(${esc(DG.check)})</span>`:'');
+  const stLine = stLine0.replace(/<\/div>$/, dgSeg + '</div>');
   const pbrBlock = `<div style="margin-top:8px"><b>PBR</b> — 연말(FnGuide, 보통주 시가총액 ÷ 지배 순자산): ${(P.years||[]).map(([y,v])=>`${y} ${f2(v)}`).join(' · ')||'<span class="muted">미수집</span>'}` +
     (pbrTxt?`<br>지금(계산): ${pbrTxt}`:'') + (P.stale_note?`<div class="muted" style="font-size:12px">${esc(P.stale_note)}</div>`:'') + ((KAs.fields||[]).length?`<div class="muted" style="font-size:12px">한국거래소 Open API 받은 항목: ${esc(KAs.fields.join(', '))}${KAs.day?` · 최근 ${esc(KAs.day)}`:''}</div>`:'') + `</div>`;
   const km = M.krx_meta;
@@ -2980,6 +2984,17 @@ function renderMarket(M){
     ['가치','가격','열기'].map(k=>therm(AXN[k], (M.axes||{})[k])).join('') + `</div>`;
   // 미니 눈금자(과거 사건): 충격 중간값(파랑) ↔ 호황 중간값(빨강) 사이 지금 점
   const RU = Object.fromEntries((M.rulers||[]).map(r=>[r.key, r]));
+  const T = M.today;
+  const tz = z => !z ? '' : ` <span style="color:${/충격/.test(z)?COLDC:/호황/.test(z)?HOTC:'var(--text-secondary)'}">(${esc(z)})</span>`;
+  const tp = p => p==null ? '' : ` <span class="muted">· 과거 월말 중 ${p<50?`낮은 쪽 ${Math.max(1,Math.round(p))}%`:`높은 쪽 ${Math.max(1,Math.round(100-p))}%`}</span>`;
+  const todayBlock = !T ? '' : !T.ok ? `<div class="muted" style="margin-top:8px;font-size:12.5px">오늘 기준: ${esc(T.why||'')}</div>` :
+    `<div style="margin-top:10px;padding:8px 12px;border:1px dashed var(--border);border-radius:8px;font-size:13.5px">` +
+    `<b>오늘 기준</b> <span class="muted" style="font-size:12px">${esc(T.day)} 종가 ${Number(T.close).toLocaleString('ko-KR',{maximumFractionDigits:2})} · 판정은 위 ${esc(M.asof)} 월말 그대로</span><br>` +
+    [T.dd5y && `${esc(T.dd5y.label)} <b>${T.dd5y.value>0?'+':''}${Math.round(T.dd5y.value)}%</b>${tz(T.dd5y.zone)}${tp(T.dd5y.pos)}`,
+     T.ret12 && `${esc(T.ret12.label)} <b>${T.ret12.value>0?'+':''}${Math.round(T.ret12.value)}%</b>${tz(T.ret12.zone)}${tp(T.ret12.pos)}`,
+     T.last_turn && `${esc(T.last_turn.month)} 거래대금 회전율 <b>${f2(T.last_turn.value)}%</b>${tp(T.last_turn.pos)}`,
+     T.mtd_turn && `이달(${esc(T.mtd_turn.month)}) ${T.mtd_turn.days}거래일 누적 회전율 ${f2(T.mtd_turn.value)}% <span class="muted">(진행 중)</span>`].filter(Boolean).join('<br>') +
+    `<div class="muted" style="font-size:11px">${esc(T.src)} · ${esc(T.check||'')}</div></div>`;
   const X = t => Math.max(0, Math.min(100, (t + 25) / 150 * 100));
   const mini = r => !r || r.t==null ? '<span class="muted" style="font-size:12px">과거 사건 비교 없음</span>' :
     `<div style="position:relative;height:30px;min-width:200px">` +
@@ -3017,7 +3032,7 @@ function renderMarket(M){
     `<div class="muted" style="font-size:11.5px">월말 값(장중 바닥·꼭대기보다 덜 빠지고 덜 올라 보임) · 과거 비교 눈금: 파란 선 = 충격 5번 중간값, 빨간 선 = 호황 고점 5번 중간값</div>`;
   const notes = (M.notes||[]).map(n=>`<div style="font-size:12.5px;margin-top:4px">• ${esc(n)}</div>`).join('');
   el.innerHTML = `<details class="warnbox" style="margin:0;border-left-color:${col[M.verdict]||'var(--warn)'};background:var(--surface-1);border:1px solid var(--border);border-left-width:3px"><summary style="cursor:pointer"><b>시장 온도</b> · ${esc(M.headline||'')} <span class="muted">(눌러서 자세히)</span></summary>` +
-    head + ind + notes + epiBlock +
+    head + todayBlock + ind + notes + epiBlock +
     `<div style="margin-top:14px;padding-top:8px;border-top:1px solid var(--border)">${pbrBlock}${stLine}` +
     `<div class="muted" style="font-size:11px;margin-top:4px">${esc(M.rule||'')}</div></div>` + tools + `</details>`;
 }

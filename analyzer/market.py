@@ -24,6 +24,7 @@ import io
 import json
 import os
 import re
+import urllib.parse
 import urllib.request
 
 from . import config
@@ -231,9 +232,188 @@ def refresh(conn=None, force=False, now=None):
             d.setdefault("krx_api", {}).update(error=res["krx_api"], error_at=now.isoformat(" ", "seconds"))
             if conn is not None:
                 db.log_fetch(conn, "market_krxapi", "KOSPI", None, 0, 0, res["krx_api"])
+    gkey = datagokr_key()
+    dg_at = d.get("dg_at") or ""
+    due = dg_at[:10] != today or (dg_at[11:13] < "13" and now.hour >= 13)     # 전 영업일 자료는 오후 1시 이후 올라옴(활용가이드)
+    if gkey and (force or (due and not recent("dg_try"))):
+        d["dg_try"] = now.isoformat(" ", "seconds")
+        try:
+            daily = _dg_rows(dg_fetch(gkey, (now.date() - dt.timedelta(days=DG_DAYS)).strftime("%Y%m%d")))
+            if not daily:
+                raise DgError("응답에 '코스피' 줄이 없음")
+            keep = {**(d.get("dg_daily") or {}), **daily}
+            d["dg_daily"] = {k: keep[k] for k in sorted(keep)[-400:]}
+            d["dg_at"], d["dg_note"] = now.isoformat(" ", "seconds"), None
+            res["datagokr"] = f"성공 {len(daily)}일(최근 {max(daily)})"
+            if conn is not None:
+                db.log_fetch(conn, "market_dg", "KOSPI", None, 1, len(daily))
+        except Exception as ex:      # noqa: BLE001
+            res["datagokr"] = f"실패: {type(ex).__name__}: {str(ex)[:160]}"
+            d["dg_note"], d["dg_err_at"] = res["datagokr"], now.isoformat(" ", "seconds")
+            if conn is not None:
+                db.log_fetch(conn, "market_dg", "KOSPI", None, 0, 0, res["datagokr"])
     if res:
         save(d)
     return res
+
+
+# ---------------------------------------------------------------- 공공데이터포털(금융위원회_지수시세정보, 2026-12-18, 사용자 인증키)
+# 활용가이드: GET, serviceKey 주소에, 응답 JSON(resultType=json), 종가 clpr·거래대금 trPrc(원)·상장시가총액 lstgMrktTotAmt(원). PER·PBR 없음.
+# 갱신: 전 영업일 자료가 다음 영업일 오후 1시 이후. 쓰임: ECOS 월 자료(약 1.5개월 늦음)와 지금 사이를 '오늘 기준' 한 줄로 채움 · 판정은 월말 그대로.
+# 주의: 이 개발 환경에서는 apis.data.go.kr 접속이 막혀 실제 응답은 PC에서 처음 확인한다(키 설정 t5).
+DG_URL = "https://apis.data.go.kr/1160100/GetMarketIndexInfoService_V3/getStockMarketIndex_V3"
+DG_DAYS = 100           # 한 번에 받는 기간(ECOS 마지막 달 말일이 들어가야 검산 가능)
+DG_TOL_CLOSE, DG_TOL_CAP = 0.005, 0.01
+
+
+class DgError(Exception):
+    pass
+
+
+def datagokr_key():
+    k = os.environ.get("DATAGOKR_KEY", "").strip()
+    if k:
+        return k
+    from .rates import key_file
+    try:
+        with open(os.path.join(os.path.dirname(key_file()), "datagokr_key.txt"), encoding="utf-8-sig") as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
+
+
+def dg_fetch(key, begin):
+    """코스피 일별 줄 목록(begin 이후). 키가 주소에 들어가므로 예외 문구에 주소를 넣지 않는다"""
+    import urllib.error
+    k = key if "%" in key else urllib.parse.quote(key, safe="")      # Encoding 키는 그대로, Decoding 키는 인코딩
+    q = urllib.parse.urlencode({"resultType": "json", "numOfRows": 200, "pageNo": 1, "idxNm": "코스피", "beginBasDt": begin})
+    req = urllib.request.Request(f"{DG_URL}?serviceKey={k}&{q}", headers={"User-Agent": UA})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            text = r.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        why = {401: "인증 실패(401 Unauthorized) — 키가 맞지 않음(마이페이지 일반 인증키 확인)",
+               403: "거절(403 Forbidden) — '금융위원회_지수시세정보' 활용신청이 확인되지 않음",
+               429: "일일 호출 허용량 초과"}.get(e.code, f"HTTP {e.code}")
+        raise DgError(why) from None
+    except urllib.error.URLError as e:
+        raise DgError(f"접속 실패: {type(e.reason).__name__}") from None
+    if text.lstrip().startswith("<"):        # 인증 오류 등은 XML로 오는 일이 있음
+        m = re.search(r"<(?:returnAuthMsg|resultMsg|errMsg)>([^<]*)<", text)
+        raise DgError("응답: " + (m.group(1) if m else text[:80]))
+    j = json.loads(text)
+    hd = (j.get("response") or {}).get("header") or {}
+    if str(hd.get("resultCode")) not in ("00", "0"):
+        raise DgError(f"응답: {hd.get('resultCode')} {hd.get('resultMsg')}")
+    items = ((j["response"].get("body") or {}).get("items")) or {}
+    it = items.get("item") if isinstance(items, dict) else None
+    return it if isinstance(it, list) else ([it] if isinstance(it, dict) else [])
+
+
+def _dg_rows(rows):
+    """→ {YYYY-MM-DD: {close, tval(원), cap(원)}} — 지수명이 정확히 '코스피'인 줄만"""
+    out = {}
+    for r in rows:
+        if str(r.get("idxNm") or "").replace(" ", "") != "코스피":
+            continue
+        b = re.sub(r"\D", "", str(r.get("basDt") or ""))
+        c = _num(r.get("clpr"))
+        if len(b) != 8 or not c:
+            continue
+        out[f"{b[:4]}-{b[4:6]}-{b[6:]}"] = {"close": c, "tval": _num(r.get("trPrc")), "cap": _num(r.get("lstgMrktTotAmt"))}
+    return out
+
+
+def _dg_month_ends(dg, before=None):
+    """다 끝난 달의 마지막 거래일 값 → {YYYYMM: (날짜, 값)}. before(YYYYMM) 이전 달만(진행 중인 달 제외)"""
+    last = max(dg) if dg else ""
+    cur = before or (last[:4] + last[5:7])
+    out = {}
+    for day in sorted(dg):
+        m = day[:4] + day[5:7]
+        if m < cur:
+            out[m] = (day, dg[day])
+    return out
+
+
+def dg_check(d):
+    """공공데이터포털 월말 값을 ECOS 같은 달과 맞춰 봄 → {'ok': True/False/None, 'text'}"""
+    dg = d.get("dg_daily") or {}
+    e = d.get("ecos") or {}
+    close, cap = e.get("close") or {}, e.get("cap") or {}
+    me = _dg_month_ends(dg)
+    both = [m for m in sorted(me) if m in close]
+    if not both:
+        return {"ok": None, "text": "검산할 달 없음(ECOS 마지막 달과 겹치는 날이 아직 없음)"}
+    m = both[-1]
+    day, v = me[m]
+    dc = v["close"] / close[m] - 1
+    bad = abs(dc) > DG_TOL_CLOSE
+    txt = f"{m[:4]}-{m[4:]} 말 종가 {v['close']:,.2f} vs ECOS {close[m]:,.2f}({dc * 100:+.2f}%)"
+    if v.get("cap") and cap.get(m):
+        dk = v["cap"] / (cap[m] * 1000) - 1          # ECOS 시가총액은 천원
+        bad = bad or abs(dk) > DG_TOL_CAP
+        txt += f" · 시가총액 {dk * 100:+.2f}%"
+    return {"ok": not bad, "text": ("검산 맞음: " if not bad else "검산 어긋남(일별 값 쓰지 않음): ") + txt}
+
+
+def _zone(t):
+    return (None if t is None else "충격기 너머" if t < 0 else "충격기 수준" if t <= 25 else "중간" if t < 75
+            else "호황 고점 수준" if t <= 100 else "호황 고점 너머")
+
+
+def today_view(d, S, rs):
+    """ECOS 월말 다음부터 지금까지: 공공데이터포털 일별로 '오늘 기준' 가격·열기(계산). 판정에는 쓰지 않음"""
+    dg = d.get("dg_daily") or {}
+    if not dg:
+        return None
+    chk = dg_check(d)
+    day = max(dg)
+    if chk["ok"] is False:
+        return {"ok": False, "day": day, "why": chk["text"]}
+    v, cur = dg[day], day[:4] + day[5:7]
+    c = v["close"]
+    merged = {m: x for m, x in ((d.get("ecos") or {}).get("close") or {}).items() if m < cur}
+    for m, (_, x) in _dg_month_ends(dg).items():
+        merged.setdefault(m, x["close"])
+    ms = sorted(merged)
+    out = {"ok": True, "day": day, "close": c, "check": chk["text"], "src": "공공데이터포털(금융위원회_지수시세정보) 일별 · 계산: 앱"}
+    RS = {r["key"]: r for r in rs if r.get("shock") is not None}
+
+    def put(key, val, label):
+        r = RS.get(key)
+        t = None if not r or r["boom"] == r["shock"] else round((val - r["shock"]) / (r["boom"] - r["shock"]) * 100)
+        out[key] = {"value": round(val, 2), "label": label, "t": t, "zone": _zone(t),
+                    "pos": position(list((S.get(key) or {}).values()), val)}
+    if len(ms) >= 59:
+        win = ms[-59:]
+        pk = max(win, key=lambda m: merged[m])
+        put("dd5y", (c / max(merged[pk], c) - 1) * 100, f"고점({pk[:4]}-{pk[4:]} 월말) 대비")
+    m12 = _add_months(cur, -12)
+    if m12 in merged:
+        put("ret12", (c / merged[m12] - 1) * 100, f"1년 등락({m12[:4]}-{m12[4:]} 월말 대비)")
+    mtd = [dg[x] for x in dg if x[:7] == day[:7]]
+    if v.get("cap") and all(x.get("tval") is not None for x in mtd):
+        out["mtd_turn"] = {"value": round(sum(x["tval"] for x in mtd) / v["cap"] * 100, 2), "days": len(mtd),
+                           "month": day[:7]}
+    first = min(dg)[:4] + min(dg)[5:7]          # 받은 기간 첫 달은 중간부터일 수 있어 빼고(달 전체가 있어야 회전율이 맞음)
+    full = [(m, dd_, x) for m, (dd_, x) in _dg_month_ends(dg).items() if m > max((S.get("vturn") or {"0": 0})) and m > first]
+    if full:
+        m, _, x = full[-1]
+        mm = [dg[k] for k in dg if k[:4] + k[5:7] == m]
+        if x.get("cap") and all(y.get("tval") is not None for y in mm):
+            tv = sum(y["tval"] for y in mm) / x["cap"] * 100
+            out["last_turn"] = {"month": f"{m[:4]}-{m[4:]}", "value": round(tv, 2), "days": len(mm),
+                                "pos": position(list((S.get("vturn") or {}).values()), tv)}
+    return out
+
+
+def _dg_status(d):
+    if not datagokr_key():
+        return {"note": "공공데이터포털 인증키 없음(설치할 때나 '재무분석 인증키 설정' 5번에서 넣을 수 있음)"}
+    return {"at": d.get("dg_at"), "error": d.get("dg_note"), "error_at": d.get("dg_err_at") if d.get("dg_note") else None,
+            "last_day": max(d["dg_daily"]) if d.get("dg_daily") else None,
+            "check": dg_check(d)["text"] if d.get("dg_daily") else None}
 
 
 # ---------------------------------------------------------------- 한국거래소 Open API(2026-12-17, 사용자 인증키)
@@ -553,7 +733,14 @@ def pbr_now(d):
     dec = close.get(f"{ly}12")
     lm = max(close) if close else None
     api = {k: v for k, v in (d.get("krx_api_daily") or {}).items() if v.get("close")}
-    if dec and api and max(api) > f"{ly}-12-31":           # 한국거래소 Open API 일별 종가가 있으면 그날 기준(더 최근)
+    dg = d.get("dg_daily") or {}
+    if dec and dg and max(dg) > f"{ly}-12-31" and dg_check(d)["ok"] is not False:   # 공공데이터포털 일별 종가(검산 통과)
+        day = max(dg)
+        c = dg[day]["close"]
+        out["b"] = {"value": round(pb * c / dec, 3), "asof": day,
+                    "formula": f"{ly}년 말 PBR {pb:.2f} × (코스피 {day} {c:,.2f}(공공데이터포털) ÷ {ly}-12 {dec:,.2f}(ECOS))",
+                    "note": "지수 비율만큼 시가총액이 움직였다고 본 근사(신규 상장·증자는 무시)"}
+    elif dec and api and max(api) > f"{ly}-12-31":           # 한국거래소 Open API 일별 종가가 있으면 그날 기준(더 최근)
         day = max(api)
         c = api[day]["close"]
         out["b"] = {"value": round(pb * c / dec, 3), "asof": day,
@@ -664,7 +851,7 @@ def summary(d=None, now=None):
     e = d.get("ecos") or {}
     if not e.get("per") or not e.get("close"):
         return {"ok": False, "why": d.get("ecos_note") or "아직 코스피 월 자료(ECOS)를 받지 못함", "pbr": pbr_now(d),
-                "fg_note": d.get("fg_note"), "krx_meta": d.get("krx_meta"), "krx_api": _krx_status(d)}
+                "fg_note": d.get("fg_note"), "krx_meta": d.get("krx_meta"), "krx_api": _krx_status(d), "datagokr": _dg_status(d)}
     S = _derived(e)
     krxm = _monthly(d.get("krx") or {})
     S["pbr"] = {m: v["pbr"] for m, v in krxm.items() if v.get("pbr") is not None}
@@ -723,7 +910,7 @@ def summary(d=None, now=None):
             "headline": headline(rs, asof), "rulers": rs, "episodes": eps,
             "rows": rows, "notes": notes, "pbr": pbr_now(d), "ecos_at": d.get("ecos_at"), "fg_at": d.get("fg_at"),
             "ecos_note": d.get("ecos_note"), "fg_note": d.get("fg_note"), "krx_meta": d.get("krx_meta"),
-            "krx_api": _krx_status(d),
+            "krx_api": _krx_status(d), "datagokr": _dg_status(d), "today": today_view(d, S, rs),
             "rule": f"축 점수 = 지표 '자국 위치'(뜨거운 쪽 100)의 평균 · {HOT} 이상 축 2개 이상 과열 · {COLD} 이하 축 2개 이상 냉각 · "
                     f"{HOT} 이상 축과 {COLD} 이하 축이 함께 있으면 신호 엇갈림(나머지 '적정'이어도 가치 축 안 지표 차이가 60 이상이면 신호 엇갈림) · 매매 신호가 아님"}
 
@@ -740,6 +927,10 @@ def prompt_lines(d=None):
     for r in s["rulers"]:
         if r.get("t") is not None:
             L.append(f"  · {r['name']}: 지금 {r['text']} / 충격 {r['shock_text']} / 호황 {r['boom_text']} → {r['zone']}")
+    t = s.get("today") or {}
+    if t.get("ok"):
+        parts = [f"{t[k]['label']} {t[k]['value']:+.1f}%" + (f"({t[k]['zone']})" if t[k].get("zone") else "") for k in ("dd5y", "ret12") if t.get(k)]
+        L.append(f"- 오늘 기준({t['day']} 종가 {t['close']:,.2f}, 공공데이터포털 일별·계산): " + " · ".join(parts))
     p = s["pbr"]
     if p.get("b") or p.get("a"):
         L.append("- 지금 PBR(계산): " + " / ".join(f"{x['value']:.2f}배({x['asof']})" for x in (p.get("b"), p.get("a")) if x))
