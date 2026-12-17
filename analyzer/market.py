@@ -2,7 +2,7 @@
 
 자료(모두 로그인 없이, 받은 값 그대로 저장 · 계산값은 계산값으로 표시):
 - 한국은행 ECOS 901Y014 「주식시장(월,년)」(원자료 한국거래소, 공식): 코스피 PER(1110000)·배당수익률(1100000)·종가(1070000)·
-  시가총액(1040000)·상장주식 회전율(1090000). 월 자료, 보통 1~1.5개월 늦음. 키는 국고채 금리와 같은 ECOS 키(rates.api_key).
+  시가총액(1040000)·거래대금(1060000). 월 자료, 보통 1~1.5개월 늦음. 키는 국고채 금리와 같은 ECOS 키(rates.api_key).
 - ECOS 902Y023 「주요국제금리」 장기금리(IRLT) 한국(KOR)(원자료 OECD, 공식) — 이익수익률 − 장기금리 계산용.
 - FnGuide 기업정보 '업종 분석'(wcomp.fnguide.com/CompanyInfo/SectorAnalysis?cmp_cd=005930, 정보업체) 의 KOSPI 줄:
   최근 5개 연말 PBR·보통주 시가총액(기말)·지배 순자산·PER·지배 순이익. 화면 정의: PBR = 보통주 시가총액 ÷ 지배 순자산.
@@ -38,7 +38,7 @@ SERIES = {   # 이름 → (통계표, 항목 경로, 시작 월, 설명)
     "dy": ("901Y014", "1100000", "200401", "코스피 배당수익률(%)"),
     "close": ("901Y014", "1070000", "200002", "코스피 종가"),
     "cap": ("901Y014", "1040000", "200501", "코스피 시가총액(천원)"),
-    "turnover": ("901Y014", "1090000", "200501", "코스피 상장주식 회전율(%)"),
+    "tval": ("901Y014", "1060000", "200501", "코스피 거래대금(천원, 월 합계)"),   # 열기 = 거래대금 ÷ 시가총액(2026-12-17 주식 수 회전율에서 바꿈)
     "rate": ("902Y023", "IRLT/KOR", "199101", "한국 장기금리(%)"),
 }
 MIN_HIST = 60          # 자국 위치를 내는 최소 월 수
@@ -169,7 +169,8 @@ def refresh(conn=None, force=False, now=None):
     d = load()
     res = {}
     recent = lambda k: (d.get(k) or "") > (now - dt.timedelta(hours=RETRY_H)).isoformat(" ", "seconds")
-    if force or (d.get("ecos_at", "")[:10] != today and not recent("ecos_try")):
+    missing = any(k not in (d.get("ecos") or {}) for k in SERIES) and d.get("ecos")      # 새 항목이 생기면 그날이라도 다시
+    if force or ((missing or d.get("ecos_at", "")[:10] != today) and not recent("ecos_try")):
         d["ecos_try"] = now.isoformat(" ", "seconds")
         key = rates.api_key()
         if not key:
@@ -448,9 +449,10 @@ def position(hist, x):
 
 def _derived(e):
     """ECOS 월 자료 → 지표별 {YYYYMM: 값}"""
-    per, dy, close, rate, to = (e.get(k) or {} for k in ("per", "dy", "close", "rate", "turnover"))
+    per, dy, close, rate, tv, cap = (e.get(k) or {} for k in ("per", "dy", "close", "rate", "tval", "cap"))
     months = sorted(close)
-    out = {"per": dict(per), "dy": dict(dy), "turnover": dict(to)}
+    out = {"per": dict(per), "dy": dict(dy)}
+    out["vturn"] = {m: round(tv[m] / cap[m] * 100, 2) for m in tv if cap.get(m)}      # 금액 회전율(%) = 그달 거래대금 ÷ 월말 시가총액
     out["erp"] = {m: round(100 / per[m] - rate[m], 3) for m in per if m in rate and per[m] > 0}
     g12, r12, dd = {}, {}, {}
     for i, m in enumerate(months):
@@ -474,7 +476,7 @@ IND = [  # 키, 이름, 축, 뜨거운 쪽(높을수록=True), 단위, 설명
     ("gap12", "12개월 평균 대비", "가격", True, "%", "계산: 종가 ÷ 최근 12개월 종가 평균 − 1"),
     ("ret12", "1년 상승률", "가격", True, "%", "계산: 종가 ÷ 12개월 전 종가 − 1"),
     ("dd5y", "5년 고점 대비", "가격", True, "%", "계산: 종가 ÷ 최근 60개월 최고 종가 − 1"),
-    ("turnover", "상장주식 회전율", "열기", True, "%", "ECOS(한국거래소) 월간"),
+    ("vturn", "거래대금 회전율", "열기", True, "%", "계산: 그달 거래대금 ÷ 월말 시가총액(ECOS·한국거래소)"),
 ]
 
 

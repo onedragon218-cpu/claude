@@ -1400,7 +1400,7 @@ class T(unittest.TestCase):
             dy = {m: 2.0 for m in ms}
             rate = {m: 3.0 for m in ms}
             to = {m: 20.0 + (i % 10) for i, m in enumerate(ms)}
-            d = {"ecos": {"per": per, "dy": dy, "close": close, "rate": rate, "turnover": to},
+            d = {"ecos": {"per": per, "dy": dy, "close": close, "rate": rate, "tval": to, "cap": {m: 100.0 for m in ms}},
                  "fg_years": {str(k): v for k, v in fy.items()}, "fg_daily": {"2026-12-17": 41326470.95}}
             s = market.summary(d)
             self.assertTrue(s["ok"])
