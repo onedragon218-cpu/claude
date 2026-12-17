@@ -8,6 +8,7 @@ $Keys = [ordered]@{
     '1' = @{ name = 'DART 인증키(전자공시)';            file = 'dart_api_key.txt' }
     '2' = @{ name = '한국은행 ECOS 인증키(국고채 금리)'; file = 'ecos_api_key.txt' }
     '3' = @{ name = '네이버 뉴스 API(Client ID·Secret)'; file = 'naver_api_key.txt' }
+    '4' = @{ name = '한국거래소 Open API 인증키(시장 온도)'; file = 'krx_api_key.txt' }
 }
 function Show-State {
     foreach ($k in $Keys.Keys) {
@@ -23,6 +24,25 @@ function Test-Ecos([string]$v) {
         if ($r.RESULT) { return "ECOS 응답: $($r.RESULT.CODE) $($r.RESULT.MESSAGE)" }
         return 'ECOS 응답을 해석하지 못했습니다'
     } catch { return 'ECOS 접속 확인 실패(인터넷 연결 확인). 일단 저장합니다' }   # 오류 문구에 주소(키 포함)가 섞일 수 있어 내지 않음
+}
+function Test-Krx([string]$v) {
+    # 코스피 지수 일별 자료를 하루치만 요청해 키와 이용 신청 상태를 보고, 받은 항목 이름(PER·PBR 있는지)을 보여 준다. 키 값은 내지 않는다.
+    try {
+        $d = (Get-Date).AddDays(-7); while ($d.DayOfWeek -in 'Saturday', 'Sunday') { $d = $d.AddDays(-1) }
+        $r = Invoke-RestMethod -Uri "https://data-dbg.krx.co.kr/svc/apis/idx/kospi_dd_trd?basDd=$($d.ToString('yyyyMMdd'))" -Headers @{ AUTH_KEY = $v } -TimeoutSec 20
+        $rows = @($r.OutBlock_1)
+        if ($rows.Count -gt 0) {
+            $f = @($rows[0].PSObject.Properties.Name)
+            $pbr = if ($f -match 'PBR') { 'PBR 항목 있음' } else { 'PBR 항목 없음' }
+            return "확인 완료(코스피 지수 $($rows.Count)줄 · $pbr · 항목: $($f -join ', '))"
+        }
+        return '응답은 왔지만 자료가 비었습니다(휴장일이거나 이용 신청 승인 전일 수 있음)'
+    } catch {
+        $code = 0
+        try { $code = [int]$_.Exception.Response.StatusCode } catch {}
+        if ($code -eq 401 -or $code -eq 403) { return "인증 실패($code): 키가 맞지 않거나 '지수' 서비스 이용 신청이 아직 승인되지 않았습니다(openapi.krx.co.kr → 마이페이지에서 확인)" }
+        return '한국거래소 접속 확인 실패(인터넷 연결 확인). 일단 저장합니다'
+    }
 }
 function Test-Dart([string]$v) {
     try {
@@ -55,9 +75,14 @@ Clear-OldInstallLog
 while ($true) {
     Write-Host ''
     Show-State
-    Write-Host '  고르기: 1~3 = 넣기·바꾸기, d1~d3 = 지우기, t3 = 저장된 네이버 키 확인만, Enter = 닫기'
+    Write-Host '  고르기: 1~4 = 넣기·바꾸기, d1~d4 = 지우기, t3 = 저장된 네이버 키 확인만, t4 = 저장된 한국거래소 키 확인만, Enter = 닫기'
     $c = "$(Read-Host '번호')".Trim()
     if (-not $c) { break }
+    if ($c -eq 't4') {
+        $kf = Join-Path $KeyDir 'krx_api_key.txt'
+        if (-not (Test-Path $kf)) { Write-Host '  저장된 한국거래소 키가 없습니다.' -ForegroundColor Yellow; continue }
+        Write-Host "  한국거래소 키 확인: $(Test-Krx "$(Get-Content $kf -Raw)".Trim())"; continue
+    }
     if ($c -eq 't3') {
         $nf = Join-Path $KeyDir 'naver_api_key.txt'
         if (-not (Test-Path $nf)) { Write-Host '  저장된 네이버 키가 없습니다.' -ForegroundColor Yellow; continue }
@@ -83,7 +108,7 @@ while ($true) {
     $v = Read-Secret "  $($Keys[$id].name)를 붙여 넣으세요(Ctrl+V 또는 마우스 오른쪽 클릭, 입력은 *로 보임)"
     if (-not $v) { Write-Host '  비어 있어 바꾸지 않았습니다.'; continue }
     if ($v -match '\s') { Write-Host '  키 중간에 빈칸이 있습니다. 다시 복사해 넣어 주세요.' -ForegroundColor Yellow; continue }
-    $msg = if ($id -eq '1') { Test-Dart $v } else { Test-Ecos $v }
+    $msg = if ($id -eq '1') { Test-Dart $v } elseif ($id -eq '4') { Test-Krx $v } else { Test-Ecos $v }
     Save-Secret $f $v; $v = $null
     Write-Host "  저장했습니다 · $msg" -ForegroundColor Green
 }

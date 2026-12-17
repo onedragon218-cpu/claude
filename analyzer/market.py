@@ -212,9 +212,152 @@ def refresh(conn=None, force=False, now=None):
             d["fg_note"] = res["fnguide"]
             if conn is not None:
                 db.log_fetch(conn, "market_fg", "KOSPI", None, 0, 0, res["fnguide"])
+    xkey = krx_api_key()
+    if xkey and (force or ((d.get("krx_api") or {}).get("at", "")[:10] != today and not recent("krx_try"))):
+        d["krx_try"] = now.isoformat(" ", "seconds")
+        try:
+            res["krx_api"] = refresh_krx_api(d, xkey, now)
+            if conn is not None:
+                db.log_fetch(conn, "market_krxapi", "KOSPI", None, 1, 1)
+        except Exception as ex:      # noqa: BLE001
+            res["krx_api"] = f"실패: {type(ex).__name__}: {str(ex)[:160]}"
+            d.setdefault("krx_api", {})["error"] = res["krx_api"]
+            if conn is not None:
+                db.log_fetch(conn, "market_krxapi", "KOSPI", None, 0, 0, res["krx_api"])
     if res:
         save(d)
     return res
+
+
+# ---------------------------------------------------------------- 한국거래소 Open API(2026-12-17, 사용자 인증키)
+# openapi.krx.co.kr 인증키 + '지수' 서비스 이용 신청이 필요. 요청은 키를 머리글(AUTH_KEY)에 넣어 data-dbg.krx.co.kr 로.
+# 주의: 이 개발 환경에서는 접속이 막혀 실제 응답 항목(PER·PBR이 있는지)은 확인하지 못했다 → 받은 항목 이름을 그대로 저장해 화면에 보여 준다.
+KRX_URL = "https://data-dbg.krx.co.kr/svc/apis/idx/kospi_dd_trd?basDd={day}"
+KRX_BACKFILL_FROM = "201001"      # Open API 자료 시작(2010년)
+KRX_BACKFILL_PER_RUN = 60         # 하루에 채우는 달 수(약 200개월 → 4일쯤, 하루 호출 한도를 넉넉히 남김)
+
+
+def krx_api_key():
+    k = os.environ.get("KRX_API_KEY", "").strip()
+    if k:
+        return k
+    from .rates import key_file
+    try:
+        with open(os.path.join(os.path.dirname(key_file()), "krx_api_key.txt"), encoding="utf-8-sig") as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
+
+
+class KrxApiError(Exception):
+    pass
+
+
+def krx_api_day(key, day):
+    """하루치 코스피 시리즈 → 줄 목록(휴장일은 빈 목록). 인증 실패는 KrxApiError(키 값은 메시지에 넣지 않음)"""
+    import urllib.error
+    req = urllib.request.Request(KRX_URL.format(day=day), headers={"AUTH_KEY": key, "User-Agent": UA})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            d = json.loads(r.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            raise KrxApiError(f"인증 실패({e.code}) — 키가 맞지 않거나 '지수' 서비스 이용 신청이 아직 승인되지 않음") from None
+        raise KrxApiError(f"HTTP {e.code}") from None
+    if not isinstance(d, dict) or "OutBlock_1" not in d:
+        raise KrxApiError("응답 형식이 예상과 다름: " + str(d)[:120])
+    return d.get("OutBlock_1") or []
+
+
+def _kospi_row(rows):
+    return next((r for r in rows if str(r.get("IDX_NM") or "").replace(" ", "") == "코스피"), None)
+
+
+def _field(row, *names):
+    for k, v in row.items():
+        ku = k.upper()
+        if ku in names or any(ku.endswith("_" + n) for n in names):
+            return _num(v)
+    return None
+
+
+def _krx_vals(row):
+    return {"close": _field(row, "CLSPRC_IDX"), "cap": _field(row, "MKTCAP"),
+            "per": _field(row, "PER"), "pbr": _field(row, "PBR"), "dy": _field(row, "DVD_YLD", "DIV_YLD", "DVD_YD")}
+
+
+def _latest_rows(key, today, back=10):
+    for i in range(back):
+        day = (today - dt.timedelta(days=i)).strftime("%Y%m%d")
+        rows = krx_api_day(key, day)
+        if rows:
+            return day, rows
+    return None, []
+
+
+def refresh_krx_api(d, key, now):
+    """오늘 자료 1번 + (PBR 항목이 있으면) 과거 월말 PBR을 조금씩 채움. 반환: 결과 문구"""
+    day, rows = _latest_rows(key, now.date())
+    if not rows:
+        raise KrxApiError("최근 10일 자료가 비어 있음(이용 신청 승인 전일 수 있음)")
+    row = _kospi_row(rows)
+    if not row:
+        raise KrxApiError("응답에 '코스피' 줄이 없음")
+    v = _krx_vals(row)
+    fields = list(row.keys())
+    has_pbr = v["pbr"] is not None
+    d["krx_api"] = {"fields": fields, "has_pbr": has_pbr, "at": now.isoformat(" ", "seconds"), "day": day,
+                    "note": ("PBR 항목 있음 — 과거 월말 PBR을 자동으로 채움" if has_pbr else
+                             "PBR 항목 없음 — 지수 종가·시가총액만 씀(과거 PBR은 거래소 파일 1번 또는 FnGuide 연말 값)")}
+    daily = d.setdefault("krx_api_daily", {})
+    daily[f"{day[:4]}-{day[4:6]}-{day[6:]}"] = v
+    for k in sorted(daily)[:-800]:
+        daily.pop(k)
+    msg = f"성공 {day} · 항목 {len(fields)}개 · {'PBR 있음' if has_pbr else 'PBR 없음'}"
+    if has_pbr:
+        msg += " · " + _backfill_krx(d, key, now)
+    return msg
+
+
+def _backfill_krx(d, key, now):
+    """월말 PBR 채우기: 아직 없는 달을 오래된 달부터 한 번에 KRX_BACKFILL_PER_RUN개. FnGuide 연말 PBR과 20% 넘게 다르면 멈춤"""
+    import calendar
+    have = {k[:4] + k[5:7] for k in (d.get("krx") or {})}
+    fy = {int(y): v.get("pbr") for y, v in (d.get("fg_years") or {}).items()}
+    m, last = KRX_BACKFILL_FROM, now.strftime("%Y%m")
+    todo = []
+    while m < last:
+        if m not in have:
+            todo.append(m)
+        m = _add_months(m, 1)
+    done = 0
+    for m in todo[:KRX_BACKFILL_PER_RUN]:
+        y, mo = int(m[:4]), int(m[4:])
+        end = dt.date(y, mo, calendar.monthrange(y, mo)[1])
+        day, rows = None, []
+        for i in range(10):
+            dd = end - dt.timedelta(days=i)
+            if dd.weekday() >= 5:
+                continue
+            rows = krx_api_day(key, dd.strftime("%Y%m%d"))
+            if rows:
+                day = dd
+                break
+        row = _kospi_row(rows) if rows else None
+        if not row:
+            continue
+        v = _krx_vals(row)
+        if v["pbr"] is None:
+            continue
+        if mo == 12 and fy.get(y) and abs(v["pbr"] / fy[y] - 1) > FG_TOL:
+            d["krx_api"]["note"] = f"{y}년 말 PBR이 FnGuide와 20% 넘게 다름(거래소 {v['pbr']:.2f} / FnGuide {fy[y]:.2f}) — 채우기를 멈춤"
+            return f"멈춤: {y}년 말 PBR 대조 불일치"
+        d.setdefault("krx", {})[day.isoformat()] = {"pbr": v["pbr"], "per": v["per"], "dy": v["dy"], "src": "Open API"}
+        done += 1
+    left = max(0, len(todo) - KRX_BACKFILL_PER_RUN)
+    d["krx_meta"] = {"file": "한국거래소 Open API", "at": now.isoformat(" ", "seconds"), "checked": True,
+                     "check": [f"월말 PBR {len(d.get('krx') or {})}개 · 남은 달 {left}개(하루에 {KRX_BACKFILL_PER_RUN}개씩)"]}
+    return f"과거 월말 PBR {done}개 채움, 남은 달 {left}개"
 
 
 # ---------------------------------------------------------------- 거래소 파일(사용자가 직접 내려받은 것)
@@ -367,7 +510,14 @@ def pbr_now(d):
     close = ((d.get("ecos") or {}).get("close") or {})
     dec = close.get(f"{ly}12")
     lm = max(close) if close else None
-    if dec and lm and lm > f"{ly}12":
+    api = {k: v for k, v in (d.get("krx_api_daily") or {}).items() if v.get("close")}
+    if dec and api and max(api) > f"{ly}-12-31":           # 한국거래소 Open API 일별 종가가 있으면 그날 기준(더 최근)
+        day = max(api)
+        c = api[day]["close"]
+        out["b"] = {"value": round(pb * c / dec, 3), "asof": day,
+                    "formula": f"{ly}년 말 PBR {pb:.2f} × (코스피 {day} {c:,.2f}(거래소 Open API) ÷ {ly}-12 {dec:,.2f}(ECOS))",
+                    "note": "지수 비율만큼 시가총액이 움직였다고 본 근사(신규 상장·증자는 무시)"}
+    elif dec and lm and lm > f"{ly}12":
         out["b"] = {"value": round(pb * close[lm] / dec, 3), "asof": f"{lm[:4]}-{lm[4:]}",
                     "formula": f"{ly}년 말 PBR {pb:.2f} × (코스피 {lm[:4]}-{lm[4:]} {close[lm]:,.2f} ÷ {ly}-12 {dec:,.2f})",
                     "note": "지수 비율만큼 시가총액이 움직였다고 본 근사(신규 상장·증자는 무시)"}
@@ -459,13 +609,19 @@ def headline(rs, asof):
     return f"{head} — 충격과 호황 사이 " + " / ".join(parts) if parts else f"{head} — 비교할 자료 부족"
 
 
+def _krx_status(d):
+    if not krx_api_key():
+        return {"note": "한국거래소 Open API 키 없음(설치할 때나 '재무분석 인증키 설정'에서 넣을 수 있음)"}
+    return d.get("krx_api") or {"note": "키 있음 · 아직 받기 전(하루 한 번 배경에서 받음, [지금 다시 받기]로 바로)"}
+
+
 def summary(d=None, now=None):
     """화면·프롬프트용 시장 온도. 자료가 없으면 {'ok': False, 'why'}"""
     d = load() if d is None else d
     e = d.get("ecos") or {}
     if not e.get("per") or not e.get("close"):
         return {"ok": False, "why": d.get("ecos_note") or "아직 코스피 월 자료(ECOS)를 받지 못함", "pbr": pbr_now(d),
-                "fg_note": d.get("fg_note"), "krx_meta": d.get("krx_meta")}
+                "fg_note": d.get("fg_note"), "krx_meta": d.get("krx_meta"), "krx_api": _krx_status(d)}
     S = _derived(e)
     krxm = _monthly(d.get("krx") or {})
     S["pbr"] = {m: v["pbr"] for m, v in krxm.items() if v.get("pbr") is not None}
@@ -523,6 +679,7 @@ def summary(d=None, now=None):
             "headline": headline(rs, asof), "rulers": rs, "episodes": eps,
             "rows": rows, "notes": notes, "pbr": pbr_now(d), "ecos_at": d.get("ecos_at"), "fg_at": d.get("fg_at"),
             "ecos_note": d.get("ecos_note"), "fg_note": d.get("fg_note"), "krx_meta": d.get("krx_meta"),
+            "krx_api": _krx_status(d),
             "rule": f"축 점수 = 지표 '자국 위치'(뜨거운 쪽 100)의 평균 · {HOT} 이상 축 2개 이상 과열 · {COLD} 이하 축 2개 이상 냉각 · "
                     f"{HOT} 이상 축과 {COLD} 이하 축이 함께 있으면 신호 엇갈림(나머지 '적정'이어도 가치 축 안 지표 차이가 60 이상이면 신호 엇갈림) · 매매 신호가 아님"}
 

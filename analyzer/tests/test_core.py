@@ -1461,6 +1461,46 @@ class T(unittest.TestCase):
         self.assertTrue(L[0].startswith("- 코스피 2026-10 월말"))
         self.assertLessEqual(len(L), 10)
 
+    def test_market_krx_open_api(self):
+        """한국거래소 Open API(2026-12-17): 받은 항목 기록, PBR 없으면 종가만, 있으면 월말 PBR 채우기·FnGuide 대조"""
+        import datetime as _dt
+        from unittest import mock
+        from analyzer import market
+        now = _dt.datetime(2026, 12, 17, 9, 0)
+        base = {"IDX_CLSS": "KRX", "IDX_NM": "코스피", "CLSPRC_IDX": "5,100.00", "MKTCAP": "4,100,000,000,000,000"}
+        def fake_no_pbr(key, day):
+            return [] if _dt.date(int(day[:4]), int(day[4:6]), int(day[6:])).weekday() >= 5 else [dict(base, BAS_DD=day), {"IDX_NM": "코스피 200"}]
+        d = {"fg_years": {"2025": {"pbr": 1.30, "equity": 25913032.31}}, "ecos": {"close": {"202512": 4214.17}}}
+        with mock.patch.object(market, "krx_api_day", fake_no_pbr):
+            msg = market.refresh_krx_api(d, "k", now)
+        self.assertIn("PBR 없음", msg)
+        self.assertFalse(d["krx_api"]["has_pbr"])
+        self.assertIn("CLSPRC_IDX", d["krx_api"]["fields"])
+        self.assertNotIn("krx", d)
+        b = market.pbr_now(d)["b"]                                          # ② 지금 PBR은 Open API 일별 종가 기준
+        self.assertEqual(b["value"], round(1.30 * 5100 / 4214.17, 3))
+        self.assertEqual(b["asof"], "2026-12-17")
+        def fake_pbr(key, day):
+            r = fake_no_pbr(key, day)
+            if r:
+                r[0]["PBR"] = "1.29" if day.startswith("2025") else "0.95"
+            return r
+        with mock.patch.object(market, "krx_api_day", fake_pbr), mock.patch.object(market, "KRX_BACKFILL_FROM", "202501"):
+            msg = market.refresh_krx_api(d, "k", now)
+        self.assertIn("채움", msg)
+        self.assertEqual(len(d["krx"]), 23)                                  # 2025-01 ~ 2026-11 월말(이번 달은 아직 안 끝남)
+        self.assertEqual(d["krx"]["2025-12-31"]["pbr"], 1.29)
+        def fake_bad(key, day):
+            r = fake_no_pbr(key, day)
+            if r:
+                r[0]["PBR"] = "3.10"
+            return r
+        d2 = {"fg_years": {"2025": {"pbr": 1.30, "equity": 1}}}
+        with mock.patch.object(market, "krx_api_day", fake_bad), mock.patch.object(market, "KRX_BACKFILL_FROM", "202512"):
+            msg = market.refresh_krx_api(d2, "k", now)
+        self.assertIn("멈춤", msg)
+        self.assertNotIn("krx", d2)
+
     def test_source_diagnose_kiwoom_8050_and_ssl(self):
         """2026-12-10: 키움 8050이 성공과 섞이면 'IP가 번갈아 바뀜', 어느 시각부터 계속이면 'IP가 바뀜' · 인증서 오류 시각에 다른 출처가 정상이면 그 사이트 쪽"""
         import datetime as _dt

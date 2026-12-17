@@ -2948,8 +2948,10 @@ function renderMarket(M){
   const pos = v => v==null ? '<span class="muted">–</span>' : `${Math.round(v)}`;
   const P = M.pbr||{};
   const pbrTxt = [P.b, P.a].filter(Boolean).map(x=>`<b>${f2(x.value)}배</b> <span class="muted">(${esc(x.asof)} · 계산: ${esc(x.formula)})</span>`).join('<br>');
+  const KAs = M.krx_api||{};
+  const kaLine = `<div class="muted" style="font-size:12px">한국거래소 Open API: ${esc(KAs.error||KAs.note||'–')}${KAs.day?` · 최근 ${esc(KAs.day)}`:''}${(KAs.fields||[]).length?` · 받은 항목 ${esc(KAs.fields.join(', '))}`:''}</div>`;
   const pbrBlock = `<div style="margin-top:8px"><b>PBR</b> — 연말(FnGuide, 보통주 시가총액 ÷ 지배 순자산): ${(P.years||[]).map(([y,v])=>`${y} ${f2(v)}`).join(' · ')||'<span class="muted">미수집</span>'}` +
-    (pbrTxt?`<br>지금(계산): ${pbrTxt}`:'') + (P.stale_note?`<div class="muted" style="font-size:12px">${esc(P.stale_note)}</div>`:'') + `</div>`;
+    (pbrTxt?`<br>지금(계산): ${pbrTxt}`:'') + (P.stale_note?`<div class="muted" style="font-size:12px">${esc(P.stale_note)}</div>`:'') + kaLine + `</div>`;
   const km = M.krx_meta;
   const tools = `<div style="margin-top:8px"><button id="mkt-ref" title="ECOS·FnGuide에서 지금 다시 받습니다">지금 다시 받기</button> ` +
     `<label style="display:inline-flex;flex-direction:row;gap:6px;align-items:center"><button id="mkt-impbtn" title="한국거래소 정보데이터시스템에서 직접 로그인해 내려받은 코스피 'PER/PBR/배당수익률' CSV를 넣습니다(PBR 과거 위치용)">거래소 파일 가져오기</button><input type="file" id="mkt-file" accept=".csv,text/csv" style="display:none"></label> ` +
