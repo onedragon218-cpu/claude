@@ -40,7 +40,10 @@ function Test-Krx([string]$v) {
     } catch {
         $code = 0
         try { $code = [int]$_.Exception.Response.StatusCode } catch {}
-        if ($code -eq 401 -or $code -eq 403) { return "인증 실패($code): 키가 맞지 않거나 '지수' 서비스 이용 신청이 아직 승인되지 않았습니다(openapi.krx.co.kr → 마이페이지에서 확인)" }
+        $why = ''
+        try { $m = "$($_.ErrorDetails.Message)".Trim(); if ($m) { try { $j = $m | ConvertFrom-Json; if ($j.respMsg) { $m = "$($j.respMsg)" } } catch {}; $why = " · 거래소 응답: $($m.Substring(0, [Math]::Min(120, $m.Length)))" } } catch {}
+        if ($code -eq 401 -or $code -eq 403) { return "인증 실패($code)$why — 키가 맞지 않거나 'KOSPI 시리즈 일별시세정보' 이용 신청이 아직 승인되지 않았습니다(openapi.krx.co.kr → 마이페이지에서 확인)" }
+        if ($code -gt 0) { return "한국거래소 응답 오류($code)$why" }
         return '한국거래소 접속 확인 실패(인터넷 연결 확인). 일단 저장합니다'
     }
 }

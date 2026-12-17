@@ -224,7 +224,7 @@ def refresh(conn=None, force=False, now=None):
                 db.log_fetch(conn, "market_krxapi", "KOSPI", None, 1, 1)
         except Exception as ex:      # noqa: BLE001
             res["krx_api"] = f"실패: {type(ex).__name__}: {str(ex)[:160]}"
-            d.setdefault("krx_api", {})["error"] = res["krx_api"]
+            d.setdefault("krx_api", {}).update(error=res["krx_api"], error_at=now.isoformat(" ", "seconds"))
             if conn is not None:
                 db.log_fetch(conn, "market_krxapi", "KOSPI", None, 0, 0, res["krx_api"])
     if res:
