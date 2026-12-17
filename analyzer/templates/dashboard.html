@@ -2943,7 +2943,7 @@ async function loadMarket(){
   catch(e){ $('#mktbar').style.display=''; $('#mktbar').innerHTML = `<div class="warnbox" style="margin:0"><b>시장 온도</b> — 불러오지 못함: ${esc(e.message)}</div>`; } }
 function renderMarket(M){
   const el = $('#mktbar'); el.style.display='';
-  const col = {'과열':'var(--bad)','냉각':'var(--info)','적정':'var(--good)','신호 엇갈림':'var(--warn)'};
+  const col = {'과열':'var(--bad)','냉각':'var(--accent)','적정':'var(--good)','신호 엇갈림':'var(--warn)'};
   const f2 = v => v==null ? '–' : Number(v).toLocaleString('ko-KR',{maximumFractionDigits:2});
   const pos = v => v==null ? '<span class="muted">–</span>' : `${Math.round(v)}`;
   const P = M.pbr||{};
@@ -2961,10 +2961,38 @@ function renderMarket(M){
   const ax = Object.entries(M.axes||{}).map(([k,v])=>`${esc(k)} ${Math.round(v)}`).join(' · ');
   const rows = (M.rows||[]).map(r=>`<tr><td class="l">${esc(r.axis)}</td><td class="l">${esc(r.name)}</td><td>${r.value==null?'<span class="muted">–</span>':f2(r.value)+esc(r.unit)}</td>` +
     `<td>${pos(r.pos_all)}</td><td>${pos(r.pos_10y)}</td><td><b>${pos(r.score)}</b></td><td class="l muted" style="white-space:normal;font-size:12px">${esc(r.asof||'')}${r.since?` · ${esc(r.since)}~ ${r.n}개월`:''} · ${esc(r.src)}${r.why?` · ${esc(r.why)}`:''}${r.stale?' · 최근 달 값 없음':''}</td></tr>`).join('');
-  el.innerHTML = `<details class="warnbox" style="margin:0;border-left-color:${col[M.verdict]||'var(--warn)'}"><summary style="cursor:pointer"><b>시장 온도</b> · 코스피 ${esc(M.asof)} 월말 — <b style="color:${col[M.verdict]||'inherit'}">${esc(M.verdict)}</b> <span class="muted">(${ax} · 100에 가까울수록 자기 과거 대비 뜨거움 · 눌러서 자세히)</span></summary>` +
+  // 눈금자: 충격 사건 중간값(0) ↔ 호황 고점 중간값(100), 지금 점. 보이는 범위 −25~125
+  const X = t => Math.max(0, Math.min(100, (t + 25) / 150 * 100));
+  const zc = z => /충격/.test(z||'') ? 'var(--accent)' : /호황/.test(z||'') ? 'var(--bad)' : 'var(--text-secondary)';
+  const rul = (M.rulers||[]).map(r => r.t==null ? `<div class="muted">${esc(r.name)}: ${esc(r.why||'자료 부족')}</div>` :
+    `<div style="display:grid;grid-template-columns:90px 1fr 160px;gap:8px;align-items:center;margin:6px 0">` +
+    `<div><b>${esc(r.name)}</b></div>` +
+    `<div style="position:relative;height:30px">` +
+      `<div style="position:absolute;left:0;right:0;top:12px;height:6px;border-radius:3px;background:linear-gradient(90deg,color-mix(in srgb,var(--accent) 22%,transparent),var(--surface-2) 50%,var(--bad-bg))"></div>` +
+      `<div style="position:absolute;left:${X(0)}%;top:6px;height:18px;border-left:2px solid var(--accent)"></div>` +
+      `<div style="position:absolute;left:${X(100)}%;top:6px;height:18px;border-left:2px solid var(--bad)"></div>` +
+      `<div style="position:absolute;left:calc(${X(0)}% - 40px);top:-4px;width:80px;text-align:center;font-size:11px;color:var(--accent)">충격 ${esc(r.shock_text)}</div>` +
+      `<div style="position:absolute;left:calc(${X(100)}% - 40px);top:-4px;width:80px;text-align:center;font-size:11px;color:var(--bad)">호황 ${esc(r.boom_text)}</div>` +
+      `<div title="지금 ${esc(r.text)}" style="position:absolute;left:calc(${X(r.t)}% - 7px);top:8px;width:14px;height:14px;border-radius:50%;background:var(--text-primary);border:2px solid var(--surface-1)"></div>` +
+    `</div>` +
+    `<div><b>${esc(r.text)}</b> <span style="color:${zc(r.zone)};font-size:12px">${esc(r.zone)}</span></div></div>`).join('');
+  const fmtv = {dd5y: v=>`${v>0?'+':''}${Math.round(v)}%`, ret12: v=>`${v>0?'+':''}${Math.round(v)}%`, per: v=>`${Number(v).toFixed(1)}배`, dy: v=>`${Number(v).toFixed(2)}%`};
+  const keys = ['dd5y','ret12','per','dy'];
+  const epi = (M.episodes||[]).map(x => `<tr${x.now?' style="font-weight:700;background:color-mix(in srgb,var(--accent) 12%,transparent)"':''}><td class="l">${esc(x.month)}</td>` +
+    `<td class="l"><span style="color:${x.kind==='충격'?'var(--accent)':x.kind==='호황'?'var(--bad)':'inherit'}">${esc(x.kind)}</span>${x.now?'':` · ${esc(x.name)}`}</td>` +
+    keys.map(k => { const v = (x.vals||{})[k]; const near = !x.now && (x.near||{})[k];
+      return `<td${near?' style="background:var(--warn-bg);font-weight:600" title="지금 값과 가까움"':''}>${v==null?'<span class="muted">–</span>':fmtv[k](v)}</td>`; }).join('') +
+    `<td>${x.fwd12==null?'<span class="muted">'+(x.now?'?':'–')+'</span>':`<span style="color:${x.fwd12>=0?'var(--good)':'var(--bad)'}">${x.fwd12>0?'+':''}${Math.round(x.fwd12)}%</span>`}</td></tr>`).join('');
+  el.innerHTML = `<details class="warnbox" style="margin:0;border-left-color:${col[M.verdict]||'var(--warn)'};background:var(--surface-1);border:1px solid var(--border);border-left-width:3px"><summary style="cursor:pointer"><b>시장 온도</b> · ${esc(M.headline||'')} <span class="muted">(눌러서 과거와 비교)</span></summary>` +
+    `<div style="margin-top:10px">${rul}</div>` +
+    `<div class="muted" style="font-size:12px">눈금: 왼쪽 파란 선 = 과거 충격 5번의 중간값, 오른쪽 빨간 선 = 호황 고점 5번의 중간값, 검은 점 = 지금. 선 바깥이면 그 사건들보다 더 나간 것.</div>` +
+    `<div class="tablewrap" style="margin-top:10px"><table><tr><th class="l">시기</th><th class="l">성격</th><th>고점 대비</th><th>1년 등락</th><th>PER</th><th>배당수익률</th><th>그 뒤 1년</th></tr>${epi}</table></div>` +
+    `<div class="muted" style="font-size:12px">월말 값(장중 바닥·꼭대기보다 덜 빠지고 덜 올라 보임) · 노란 칸 = 지금 값과 가까움(고점 대비·1년 ±${'5·10'}%p, PER ±1.5, 배당 ±0.2%p) · 그 뒤 1년은 기록이지 예측이 아님 · 고점 대비 = 직전 5년 최고 월말 종가 대비 · 출처 ECOS(한국거래소)</div>` +
+    (M.notes||[]).filter(n=>/^PER 계단/.test(n)).map(n=>`<div style="font-size:13px;margin-top:4px">• ${esc(n)}</div>`).join('') +
+    `<details style="margin-top:8px"><summary style="cursor:pointer">자세히 — 자기 과거 대비 위치표(${esc(M.verdict)} · ${ax}) · PBR</summary>` +
     `<div class="tablewrap" style="margin-top:8px"><table><tr><th class="l">축</th><th class="l">지표</th><th>값</th><th>전체 기간 위치</th><th>최근 10년 위치</th><th>온도 점수</th><th class="l">기준·출처</th></tr>${rows}</table></div>` +
-    (M.notes||[]).map(n=>`<div style="font-size:13px;margin-top:4px">• ${esc(n)}</div>`).join('') + pbrBlock +
-    `<div class="muted" style="font-size:12px;margin-top:6px">${esc(M.rule||'')} · 위치 = 그 지표의 과거 월 값 가운데 지금보다 낮은 비율(배당수익률·이익수익률−금리는 낮을수록 뜨거워 100−위치가 점수) · ECOS 받은 때 ${esc(M.ecos_at||'–')} · FnGuide ${esc(M.fg_at||'–')}</div>` + tools + `</details>`;
+    (M.notes||[]).filter(n=>!/^PER 계단/.test(n)).map(n=>`<div style="font-size:13px;margin-top:4px">• ${esc(n)}</div>`).join('') + pbrBlock +
+    `<div class="muted" style="font-size:12px;margin-top:6px">${esc(M.rule||'')} · 위치 = 그 지표의 과거 월 값 가운데 지금보다 낮은 비율(배당수익률·이익수익률−금리는 낮을수록 뜨거워 100−위치가 점수) · ECOS 받은 때 ${esc(M.ecos_at||'–')} · FnGuide ${esc(M.fg_at||'–')}</div></details>` + tools + `</details>`;
 }
 document.addEventListener('click', async e => {
   if (e.target.closest('#mkt-impbtn')){ e.preventDefault(); $('#mkt-file').click(); return; }

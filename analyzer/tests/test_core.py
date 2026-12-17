@@ -1432,6 +1432,35 @@ class T(unittest.TestCase):
         finally:
             config.DATA_DIR = old
 
+    def test_market_episodes_real_kospi(self):
+        """시장 온도 2차(2026-12-17): 실제 ECOS 월말 값으로 과거 충격·호황 사건과 견주기 — 한 문장·눈금자·그 뒤 1년"""
+        from analyzer import market
+        f = json.load(open(os.path.join(os.path.dirname(__file__), "kospi_ecos_sample.json"), encoding="utf-8"))
+        close = dict(f["close"])
+        for y in range(2001, 2006):     # 2006년 앞 60개월(고점 대비 계산용) — 그 시절 코스피는 모두 2,064.85 아래라 결과가 같음
+            for mo in range(1, 13):
+                close[f"{y}{mo:02d}"] = 1000.0
+        s = market.summary({"ecos": {"close": close, "per": f["per"], "dy": f["dy"]}})
+        ep = {x["month"]: x for x in s["episodes"]}
+        self.assertEqual(ep["2008-10"]["vals"]["dd5y"], -46.09)          # 1,113.06 ÷ 2,064.85 − 1
+        self.assertEqual(ep["2008-10"]["fwd12"], 42.0)                    # 1,580.69 ÷ 1,113.06 − 1
+        self.assertEqual(ep["2022-09"]["vals"]["dd5y"], -34.62)          # 2,155.49 ÷ 3,296.68 − 1
+        self.assertIsNone(ep["2026-06"]["fwd12"])                         # 12개월 뒤 자료 아직 없음
+        now = s["episodes"][-1]
+        self.assertTrue(now["now"])
+        self.assertEqual(now["vals"]["dd5y"], -32.39)                     # 5,730.74 ÷ 8,476.48 − 1
+        r = {x["key"]: x for x in s["rulers"]}
+        self.assertEqual(r["per"]["shock"], 9.74)                         # 충격 5번 PER 중간값
+        self.assertEqual(r["dy"]["boom"], 1.28)
+        self.assertEqual(r["dy"]["t"], 117)                               # (1.11 − 2.30) ÷ (1.28 − 2.30)
+        self.assertEqual(r["ret12"]["zone"], "호황 고점 수준")
+        self.assertIn("신호 엇갈림", s["headline"])
+        self.assertTrue(ep["2020-03"]["near"]["dd5y"])                    # −31.6% vs 지금 −32.4%
+        self.assertFalse(ep["2008-10"]["near"]["dy"])
+        L = market.prompt_lines({"ecos": {"close": close, "per": f["per"], "dy": f["dy"]}})
+        self.assertTrue(L[0].startswith("- 코스피 2026-10 월말"))
+        self.assertLessEqual(len(L), 10)
+
     def test_source_diagnose_kiwoom_8050_and_ssl(self):
         """2026-12-10: 키움 8050이 성공과 섞이면 'IP가 번갈아 바뀜', 어느 시각부터 계속이면 'IP가 바뀜' · 인증서 오류 시각에 다른 출처가 정상이면 그 사이트 쪽"""
         import datetime as _dt

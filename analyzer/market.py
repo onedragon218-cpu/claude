@@ -375,6 +375,90 @@ def pbr_now(d):
     return out
 
 
+# ---------------------------------------------------------------- 과거 사건과 견주기(2026-12-17 2차)
+# 월말 기준(장중 바닥·꼭대기보다 덜 빠지고 덜 올라 보임). 이름은 널리 쓰는 명칭, 원인이 확인 안 된 때는 '최근 고점'처럼 성격만.
+EPISODES = [
+    ("200710", "호황", "중국 펀드 열풍 고점"),
+    ("200810", "충격", "글로벌 금융위기"),
+    ("201104", "호황", "자동차·화학·정유 랠리 고점"),
+    ("201109", "충격", "유럽 재정위기·미국 신용등급 강등"),
+    ("201801", "호황", "반도체 호황 고점"),
+    ("201810", "충격", "미중 무역분쟁"),
+    ("202003", "충격", "코로나19"),
+    ("202106", "호황", "유동성 고점"),
+    ("202209", "충격", "긴축·금리 급등"),
+    ("202606", "호황", "최근 고점"),
+]
+RULER = [  # 키, 이름, 표시 형식, '가깝다' 폭(사건표 칸 색칠)
+    ("dd5y", "고점 대비", "{:+.0f}%", 5.0),
+    ("ret12", "1년 등락", "{:+.0f}%", 10.0),
+    ("per", "PER", "{:.1f}배", 1.5),
+    ("dy", "배당수익률", "{:.2f}%", 0.2),
+]
+
+
+def _ym(m):
+    return f"{m[:4]}-{m[4:]}"
+
+
+def _add_months(m, k):
+    y, mo = int(m[:4]), int(m[4:]) + k
+    y, mo = y + (mo - 1) // 12, (mo - 1) % 12 + 1
+    return f"{y}{mo:02d}"
+
+
+def episodes(e, S, asof):
+    """사건표: [{month, kind, name, vals{키: 값}, fwd12, now}] — 마지막 줄이 지금"""
+    close = e.get("close") or {}
+    out = []
+    for m, kind, name in EPISODES:
+        if m > asof or m not in close:
+            continue
+        f = _add_months(m, 12)
+        out.append({"month": _ym(m), "kind": kind, "name": name, "vals": {k: (S.get(k) or {}).get(m) for k, *_ in RULER},
+                    "fwd12": round((close[f] / close[m] - 1) * 100, 1) if f in close else None, "now": False})
+    out.append({"month": _ym(asof), "kind": "지금", "name": "지금", "vals": {k: (S.get(k) or {}).get(asof) for k, *_ in RULER},
+                "fwd12": None, "now": True})
+    return out
+
+
+def rulers(eps):
+    """눈금자: 충격 사건 중간값(0) ↔ 호황 사건 중간값(100) 사이 지금 위치. 중간값을 쓰는 까닭: 사건이 5개뿐이라 한 사건(예: 1년 +176%)에 끌려가지 않게"""
+    import statistics
+    now = eps[-1]["vals"]
+    out = []
+    for k, name, fmt, _ in RULER:
+        sh = [x["vals"][k] for x in eps if x["kind"] == "충격" and x["vals"].get(k) is not None]
+        bo = [x["vals"][k] for x in eps if x["kind"] == "호황" and x["vals"].get(k) is not None]
+        v = now.get(k)
+        if v is None or len(sh) < 2 or len(bo) < 2:
+            out.append({"key": k, "name": name, "value": v, "t": None, "why": "자료 부족"})
+            continue
+        s, b = statistics.median(sh), statistics.median(bo)
+        t = None if b == s else round((v - s) / (b - s) * 100)
+        zone = (None if t is None else "충격기 너머" if t < 0 else "충격기 수준" if t <= 25 else "중간" if t < 75
+                else "호황 고점 수준" if t <= 100 else "호황 고점 너머")
+        out.append({"key": k, "name": name, "value": v, "shock": s, "boom": b, "t": t, "zone": zone,
+                    "text": fmt.format(v), "shock_text": fmt.format(s), "boom_text": fmt.format(b), "n": [len(sh), len(bo)]})
+    return out
+
+
+def headline(rs, asof):
+    """한 문장: 어느 지표가 충격 쪽이고 어느 지표가 호황 쪽인지(값 포함)"""
+    sh = [f"{r['name']} {r['text']}" for r in rs if r.get("t") is not None and r["t"] <= 25]
+    bo = [f"{r['name']} {r['text']}" for r in rs if r.get("t") is not None and r["t"] >= 75]
+    mid = [f"{r['name']} {r['text']}" for r in rs if r.get("t") is not None and 25 < r["t"] < 75]
+    head = f"코스피 {_ym(asof)} 월말"
+    if sh and bo:
+        return f"{head} — 충격기 수준: {'·'.join(sh)} / 호황 고점 수준: {'·'.join(bo)} → 신호 엇갈림"
+    if sh and len(sh) >= len(rs) - 1:
+        return f"{head} — 과거 충격기와 닮음: {'·'.join(sh)}" + (f" (중간: {'·'.join(mid)})" if mid else "")
+    if bo and len(bo) >= len(rs) - 1:
+        return f"{head} — 과거 호황 고점과 닮음: {'·'.join(bo)}" + (f" (중간: {'·'.join(mid)})" if mid else "")
+    parts = ([f"충격기 쪽: {'·'.join(sh)}"] if sh else []) + ([f"호황 쪽: {'·'.join(bo)}"] if bo else []) + ([f"중간: {'·'.join(mid)}"] if mid else [])
+    return f"{head} — 충격과 호황 사이 " + " / ".join(parts) if parts else f"{head} — 비교할 자료 부족"
+
+
 def summary(d=None, now=None):
     """화면·프롬프트용 시장 온도. 자료가 없으면 {'ok': False, 'why'}"""
     d = load() if d is None else d
@@ -430,7 +514,13 @@ def summary(d=None, now=None):
         notes.append("PER 계단(지수는 거의 그대로인데 PER만 크게 바뀐 달 — 이익 기준 교체로 보임): " + " · ".join(steps))
     if len(ax) < 3:
         notes.append(f"축 {len(ax)}개로만 판정(빠진 축: {', '.join(k for k in ('가치', '가격', '열기') if k not in ax)})")
+    eps = episodes(e, S, asof)
+    rs = rulers(eps)
+    for x in eps:                     # 사건표 칸: 지금 값과 가까우면 표시
+        x["near"] = {k: (x["vals"].get(k) is not None and eps[-1]["vals"].get(k) is not None
+                         and abs(x["vals"][k] - eps[-1]["vals"][k]) <= w) for k, _, _, w in RULER}
     return {"ok": True, "market": "코스피", "asof": f"{asof[:4]}-{asof[4:]}", "verdict": verdict, "axes": ax,
+            "headline": headline(rs, asof), "rulers": rs, "episodes": eps,
             "rows": rows, "notes": notes, "pbr": pbr_now(d), "ecos_at": d.get("ecos_at"), "fg_at": d.get("fg_at"),
             "ecos_note": d.get("ecos_note"), "fg_note": d.get("fg_note"), "krx_meta": d.get("krx_meta"),
             "rule": f"축 점수 = 지표 '자국 위치'(뜨거운 쪽 100)의 평균 · {HOT} 이상 축 2개 이상 과열 · {COLD} 이하 축 2개 이상 냉각 · "
@@ -442,15 +532,16 @@ def prompt_lines(d=None):
     s = summary(d)
     if not s.get("ok"):
         return [f"- [미수집] {s.get('why')}"]
-    fmt = lambda r: (f"{r['name']} {r['value']:,.2f}{r['unit']}"
-                     + (f"(과거 {r['since']}~ 대비 위치 {r['pos_all']:.0f}/100)" if r.get("pos_all") is not None else ""))
-    vals = [fmt(r) for r in s["rows"] if r.get("value") is not None]
-    L = [f"- 코스피 {s['asof']} 월말 기준 '{s['verdict']}' (축 점수 " + " · ".join(f"{k} {v:.0f}" for k, v in s["axes"].items())
-         + ", 100에 가까울수록 자기 과거 대비 뜨거움) · 출처 ECOS(한국거래소·OECD) · 계산: 앱",
-         "- " + " / ".join(vals)]
+    sh = [x["month"] for x in s["episodes"] if x["kind"] == "충격"]
+    bo = [x["month"] for x in s["episodes"] if x["kind"] == "호황"]
+    L = [f"- {s['headline']} (출처 ECOS·한국거래소 월말 · 계산: 앱)",
+         f"- 비교 기준: 충격 사건 {len(sh)}개({', '.join(sh)}) 중간값 ↔ 호황 고점 {len(bo)}개({', '.join(bo)}) 중간값"]
+    for r in s["rulers"]:
+        if r.get("t") is not None:
+            L.append(f"  · {r['name']}: 지금 {r['text']} / 충격 {r['shock_text']} / 호황 {r['boom_text']} → {r['zone']}")
     p = s["pbr"]
     if p.get("b") or p.get("a"):
-        L.append("- 지금 PBR(계산): " + " / ".join(f"{x['value']:.2f}배({x['asof']}, {x['formula']})" for x in (p.get("b"), p.get("a")) if x))
-    L += [f"- {n}" for n in s["notes"]]
+        L.append("- 지금 PBR(계산): " + " / ".join(f"{x['value']:.2f}배({x['asof']})" for x in (p.get("b"), p.get("a")) if x))
+    L += [f"- {n}" for n in s["notes"] if n.startswith("PER 계단")]
     L.append("- 이 절은 시장 배경 참고용. 회사 판정·적정가 계산에 쓰지 말 것.")
     return L
