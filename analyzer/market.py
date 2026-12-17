@@ -252,6 +252,20 @@ def refresh(conn=None, force=False, now=None):
             d["dg_note"], d["dg_err_at"] = res["datagokr"], now.isoformat(" ", "seconds")
             if conn is not None:
                 db.log_fetch(conn, "market_dg", "KOSPI", None, 0, 0, res["datagokr"])
+    eqd = d.get("eq") or {}
+    if gkey and (force or ((eqd.get("at") or "")[:10] != today and not recent("eq_try"))):
+        d["eq_try"] = now.isoformat(" ", "seconds")
+        try:
+            msg = eq_step(d, gkey, now)
+            d["eq"]["at"], d["eq"]["note"] = now.isoformat(" ", "seconds"), msg
+            res["eq"] = msg
+            if conn is not None and msg != "할 일 없음":
+                db.log_fetch(conn, "market_eq", "KOSPI", None, 1, 1)
+        except Exception as ex:      # noqa: BLE001
+            res["eq"] = f"실패: {type(ex).__name__}: {str(ex)[:160]}"
+            d.setdefault("eq", {"years": {}})["note"] = res["eq"]
+            if conn is not None:
+                db.log_fetch(conn, "market_eq", "KOSPI", None, 0, 0, res["eq"])
     if res:
         save(d)
     return res
@@ -282,18 +296,18 @@ def datagokr_key():
         return None
 
 
-def dg_fetch(key, begin):
-    """코스피 일별 줄 목록(begin 이후). 키가 주소에 들어가므로 예외 문구에 주소를 넣지 않는다"""
+def _dg_get(key, url, params):
+    """공공데이터포털 GET 1번 → (줄 목록, 전체 건수). 키가 주소에 들어가므로 예외 문구에 주소·키를 넣지 않는다"""
     import urllib.error
     k = key if "%" in key else urllib.parse.quote(key, safe="")      # Encoding 키는 그대로, Decoding 키는 인코딩
-    q = urllib.parse.urlencode({"resultType": "json", "numOfRows": 200, "pageNo": 1, "idxNm": "코스피", "beginBasDt": begin})
-    req = urllib.request.Request(f"{DG_URL}?serviceKey={k}&{q}", headers={"User-Agent": UA})
+    q = urllib.parse.urlencode({"resultType": "json", **params})
+    req = urllib.request.Request(f"{url}?serviceKey={k}&{q}", headers={"User-Agent": UA})
     try:
-        with urllib.request.urlopen(req, timeout=30) as r:
+        with urllib.request.urlopen(req, timeout=60) as r:
             text = r.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
         why = {401: "인증 실패(401 Unauthorized) — 키가 맞지 않음(마이페이지 일반 인증키 확인)",
-               403: "거절(403 Forbidden) — '금융위원회_지수시세정보' 활용신청이 확인되지 않음",
+               403: "거절(403 Forbidden) — 이 API의 활용신청이 확인되지 않음",
                429: "일일 호출 허용량 초과"}.get(e.code, f"HTTP {e.code}")
         raise DgError(why) from None
     except urllib.error.URLError as e:
@@ -305,9 +319,20 @@ def dg_fetch(key, begin):
     hd = (j.get("response") or {}).get("header") or {}
     if str(hd.get("resultCode")) not in ("00", "0"):
         raise DgError(f"응답: {hd.get('resultCode')} {hd.get('resultMsg')}")
-    items = ((j["response"].get("body") or {}).get("items")) or {}
+    body = j["response"].get("body") or {}
+    items = body.get("items") or {}
     it = items.get("item") if isinstance(items, dict) else None
-    return it if isinstance(it, list) else ([it] if isinstance(it, dict) else [])
+    rows = it if isinstance(it, list) else ([it] if isinstance(it, dict) else [])
+    try:
+        total = int(body.get("totalCount") or 0)
+    except (TypeError, ValueError):
+        total = len(rows)
+    return rows, total
+
+
+def dg_fetch(key, begin):
+    """코스피 일별 줄 목록(begin 이후)"""
+    return _dg_get(key, DG_URL, {"numOfRows": 200, "pageNo": 1, "idxNm": "코스피", "beginBasDt": begin})[0]
 
 
 def _dg_rows(rows):
@@ -406,6 +431,136 @@ def today_view(d, S, rs):
             out["last_turn"] = {"month": f"{m[:4]}-{m[4:]}", "value": round(tv, 2), "days": len(mm),
                                 "pos": position(list((S.get("vturn") or {}).values()), tv)}
     return out
+
+
+# ---------------------------------------------------------------- 과거 PBR(2026-12-18): 코스피 상장사 자본 합계
+# 상장 목록: 금융위원회_KRX상장종목정보(getItemInfo_V3, 기준일자의 전체 상장 종목, mrktCtg=KOSPI, crno 법인등록번호)
+# 자본: 금융위원회_기업재무정보(getSummFinaStat_V2, 사업연도별 전체 회사, enpTcptAmt 총자본, 연결 우선·없으면 별도)
+# PBR(계산) = ECOS 월말 코스피 시가총액 ÷ 결산 자본 합계. 이미 받은 FnGuide 연말 PBR과 ±5%(EQ_TOL) 안일 때만 씀(검산은 추가 호출 없음).
+# 받기: 하루 1개 연도(최근 → 과거), 받은 연도는 다시 안 받음. 막히면 거래소 파일(예비).
+LISTED_URL = "https://apis.data.go.kr/1160100/GetKrxListedInfoService_V3/getItemInfo_V3"
+FINA_URL = "https://apis.data.go.kr/1160100/service/GetFinaStatInfoService_V2/getSummFinaStat_V2"
+EQ_TOL = 0.05
+EQ_FIRST = 2010             # 이보다 앞은 찾지 않음
+EQ_MAX_PAGES = 15           # 한 연도 재무 자료 최대 쪽수(쪽당 10,000줄)
+
+
+def _kospi_crnos(key, y):
+    """y년 마지막 거래일의 코스피 상장 법인 → (기준일, {crno: 법인명}). 12-31은 휴장이라 30일부터 거꾸로"""
+    for dd in range(30, 20, -1):
+        day = f"{y}12{dd:02d}"
+        if dt.date(y, 12, dd).weekday() >= 5:
+            continue
+        rows, _ = _dg_get(key, LISTED_URL, {"numOfRows": 10000, "pageNo": 1, "basDt": day})
+        if rows:
+            out = {}
+            for r in rows:
+                c = re.sub(r"\D", "", str(r.get("crno") or ""))
+                if str(r.get("mrktCtg") or "").upper() == "KOSPI" and len(c) == 13:
+                    out[c] = str(r.get("corpNm") or r.get("itmsNm") or "")
+            return day, out
+    return None, {}
+
+
+def _equity_by_crno(key, y):
+    """y 사업연도 요약재무제표 → ({crno: (자본, 연결/별도)}, 전체 건수, 받은 쪽수)"""
+    best, total, page = {}, 0, 0
+    while page < EQ_MAX_PAGES:
+        page += 1
+        rows, total = _dg_get(key, FINA_URL, {"numOfRows": 10000, "pageNo": page, "bizYear": y})
+        for r in rows:
+            c = re.sub(r"\D", "", str(r.get("crno") or ""))
+            v = _num(r.get("enpTcptAmt"))
+            if len(c) != 13 or v is None:
+                continue
+            cons = "연결" in str(r.get("fnclDcdNm") or "") or str(r.get("fnclDcd") or "").startswith("11")
+            rank = (1 if cons else 0, str(r.get("basDt") or ""))
+            if c not in best or rank > best[c][2]:
+                best[c] = (v, "연결" if cons else "별도", rank)
+        if not rows or page * 10000 >= total:
+            break
+    return {c: (v, k) for c, (v, k, _) in best.items()}, total, page
+
+
+def eq_step(d, key, now):
+    """하루 1개 연도: 아직 없는 가장 최근 연도부터. 반환: 결과 문구"""
+    eq = d.setdefault("eq", {"years": {}})
+    ys = eq["years"]
+    last_closed = now.year - 1 if now.month >= 5 else now.year - 2      # 사업보고서(3월 말) 반영 뒤
+    stop = eq.get("earliest")                                          # 더 과거는 자료 없음으로 확인된 해
+    todo = [y for y in range(last_closed, EQ_FIRST - 1, -1) if str(y) not in ys and (stop is None or y > stop)]
+    if not todo:
+        return "할 일 없음"
+    y = todo[0]
+    day, crnos = _kospi_crnos(key, y)
+    if not crnos:
+        eq["earliest"] = y
+        return f"{y}년 말 코스피 상장 목록 없음 — 여기까지(그 앞은 찾지 않음)"
+    eqs, total, pages = _equity_by_crno(key, y)
+    hit = {c: eqs[c] for c in crnos if c in eqs}
+    if not hit:
+        eq["earliest"] = y
+        return f"{y} 사업연도 재무 자료 없음(전체 {total}건) — 여기까지"
+    ys[str(y)] = {"equity": sum(v for v, _ in hit.values()), "n_kospi": len(crnos), "n_hit": len(hit),
+                  "n_cons": sum(1 for _, k in hit.values() if k == "연결"), "listed_day": day, "fin_total": total,
+                  "pages": pages, "at": now.isoformat(" ", "seconds"),
+                  "missing": sorted(crnos[c] for c in crnos if c not in eqs)[:30]}
+    return f"{y}년 받음: 코스피 {len(crnos)}곳 중 {len(hit)}곳 자본 합계 {ys[str(y)]['equity'] / 1e12:,.1f}조"
+
+
+def eq_check(d):
+    """계산 연말 PBR(ECOS 12월 시가총액 ÷ 자본 합계)과 FnGuide 연말 PBR 비교 → {'ok', 'text', 'rows'}. 추가 호출 없음"""
+    ys = (d.get("eq") or {}).get("years") or {}
+    cap = ((d.get("ecos") or {}).get("cap") or {})
+    fy = {k: v.get("pbr") for k, v in (d.get("fg_years") or {}).items()}
+    rows = []
+    for y, v in sorted(ys.items()):
+        c = cap.get(f"{y}12")
+        if c and v.get("equity"):
+            calc = c * 1000 / v["equity"]
+            rows.append((y, round(calc, 3), fy.get(y)))
+    both = [(y, c, f) for y, c, f in rows if f]
+    if not both:
+        return {"ok": None, "text": "검산 전(FnGuide 연말 PBR과 겹치는 연도를 아직 못 받음)", "rows": rows}
+    bad = [(y, c, f) for y, c, f in both if abs(c / f - 1) > EQ_TOL]
+    txt = " · ".join(f"{y} {c:.2f} vs {f:.2f}({(c / f - 1) * 100:+.1f}%)" for y, c, f in both)
+    if bad:
+        return {"ok": False, "text": f"검산 어긋남(±{EQ_TOL * 100:.0f}% 밖, 쓰지 않음): {txt}", "rows": rows}
+    return {"ok": True, "text": f"검산 맞음(FnGuide 연말 PBR과 ±{EQ_TOL * 100:.0f}% 안): {txt}", "rows": rows}
+
+
+def eq_pbr_series(d):
+    """검산 통과 때만 월별 PBR(계산) {YYYYMM: 값}. 1~11월은 전년 말 자본, 12월은 그해 말 자본(연말 PBR 정의)"""
+    if eq_check(d)["ok"] is not True:
+        return {}
+    ys = {int(y): v["equity"] for y, v in ((d.get("eq") or {}).get("years") or {}).items() if v.get("equity")}
+    cap = ((d.get("ecos") or {}).get("cap") or {})
+    out = {}
+    for m, c in cap.items():
+        y = int(m[:4])
+        base = y if m[4:] == "12" and y in ys else y - 1
+        if base in ys:
+            out[m] = round(c * 1000 / ys[base], 3)
+    return out
+
+
+def _eq_status(d):
+    eq = d.get("eq") or {}
+    ys = eq.get("years") or {}
+    if not ys and not eq.get("note"):
+        return None
+    return {"years": sorted(ys), "note": eq.get("note"), "at": eq.get("at"), "earliest": eq.get("earliest"),
+            "check": eq_check(d)["text"] if ys else None,
+            "cover": {y: f"{v['n_hit']}/{v['n_kospi']}" for y, v in ys.items()}}
+
+
+def _pbr_why(d):
+    st = _eq_status(d)
+    if not datagokr_key():
+        return "공공데이터포털 키를 넣으면 과거 PBR을 하루 1개 연도씩 계산(또는 거래소 파일 가져오기)"
+    if not st:
+        return "과거 PBR 채우기 시작 전(하루 1개 연도씩, 공공데이터포털)"
+    return f"과거 PBR 채우는 중: {', '.join(st['years']) or '아직 없음'} 받음 · {st.get('check') or ''} · 최근: {st.get('note') or ''}"
 
 
 def _dg_status(d):
@@ -857,14 +1012,19 @@ def summary(d=None, now=None):
     S = _derived(e)
     krxm = _monthly(d.get("krx") or {})
     S["pbr"] = {m: v["pbr"] for m, v in krxm.items() if v.get("pbr") is not None}
+    eqs = eq_pbr_series(d)
+    if eqs:                       # 우선순위: 공공데이터포털 자본 합계(검산 통과) → 거래소 파일
+        S["pbr"] = eqs
     asof = max(e["close"])
     rows, axes = [], {}
     for key, name, axis, hot_high, unit, src in IND:
+        if key == "pbr" and eqs:
+            src = "계산: ECOS 월말 시가총액 ÷ 코스피 상장사 자본 합계(공공데이터포털 기업재무정보·상장종목정보, 연결 우선 총자본)"
         ser = S.get(key) or {}
         cur_m = max((m for m in ser if m <= asof), default=None)
         if cur_m is None:
             rows.append({"key": key, "name": name, "axis": axis, "value": None, "unit": unit, "src": src,
-                         "why": "자료 없음" + (" — 거래소 파일을 가져오면 채워짐" if key == "pbr" else
+                         "why": "자료 없음" + (" — " + _pbr_why(d) if key == "pbr" else
                                              " — ECOS에서 아직 안 받음, [지금 다시 받기]를 누르면 채워짐" if key == "vturn" else "")})
             continue
         x = ser[cur_m]
@@ -912,7 +1072,7 @@ def summary(d=None, now=None):
             "headline": headline(rs, asof), "rulers": rs, "episodes": eps,
             "rows": rows, "notes": notes, "pbr": pbr_now(d), "ecos_at": d.get("ecos_at"), "fg_at": d.get("fg_at"),
             "ecos_note": d.get("ecos_note"), "fg_note": d.get("fg_note"), "krx_meta": d.get("krx_meta"),
-            "krx_api": _krx_status(d), "datagokr": _dg_status(d), "today": today_view(d, S, rs),
+            "krx_api": _krx_status(d), "datagokr": _dg_status(d), "today": today_view(d, S, rs), "eq": _eq_status(d),
             "rule": f"축 점수 = 지표 '자국 위치'(뜨거운 쪽 100)의 평균 · {HOT} 이상 축 2개 이상 과열 · {COLD} 이하 축 2개 이상 냉각 · "
                     f"{HOT} 이상 축과 {COLD} 이하 축이 함께 있으면 신호 엇갈림(나머지 '적정'이어도 가치 축 안 지표 차이가 60 이상이면 신호 엇갈림) · 매매 신호가 아님"}
 

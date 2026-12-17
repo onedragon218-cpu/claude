@@ -2955,7 +2955,9 @@ function renderMarket(M){
     ` · 한국거래소 Open API <span style="color:${kaBad?'var(--bad)':KAs.at?'var(--good)':'var(--text-secondary)'}">${esc(kaBad?KAs.error.replace(/^실패: KrxApiError: /,'실패: ')+(KAs.error_at?` (${String(KAs.error_at).slice(5,16)} 시도 · 승인 뒤라면 [지금 다시 받기])`:'')+(KAs.end&&!KAs.ended?` · ${KAs.end}에 서비스 종료 예정(거래소 공지)`:''):(KAs.at?'받음 '+String(KAs.at).slice(5,16)+' · '+(KAs.note||''):(KAs.note||'–')))}</span></div>`;
   const DG = M.datagokr||{};
   const dgSeg = ` · 공공데이터포털 <span style="color:${DG.error?'var(--bad)':DG.at?'var(--good)':'var(--text-secondary)'}">${esc(DG.error?DG.error.replace(/^실패: DgError: /,'실패: ')+(DG.error_at?` (${String(DG.error_at).slice(5,16)} 시도)`:''):(DG.at?'받음 '+String(DG.at).slice(5,16)+(DG.last_day?` · 최근 ${DG.last_day}`:''):(DG.note||'–')))}</span>` +
-    (DG.check?` <span class="muted" style="font-size:11.5px">(${esc(DG.check)})</span>`:'');
+    (DG.check?` <span class="muted" style="font-size:11.5px">(${esc(DG.check)})</span>`:'') +
+    (M.eq?`<br>과거 PBR 채우기(하루 1개 연도): ${(M.eq.years||[]).length?esc(M.eq.years.join('·'))+' 받음':'시작 전'}${M.eq.earliest?` · ${M.eq.earliest}년 이전 자료 없음`:''}` +
+      ` <span class="muted" style="font-size:11.5px">· 최근: ${esc(M.eq.note||'–')}${M.eq.check?' · '+esc(M.eq.check):''}</span>`:'');
   const stLine = stLine0.replace(/<\/div>$/, dgSeg + '</div>');
   const pbrBlock = `<div style="margin-top:8px"><b>PBR</b> — 연말(FnGuide, 보통주 시가총액 ÷ 지배 순자산): ${(P.years||[]).map(([y,v])=>`${y} ${f2(v)}`).join(' · ')||'<span class="muted">미수집</span>'}` +
     (pbrTxt?`<br>지금(계산): ${pbrTxt}`:'') + (P.stale_note?`<div class="muted" style="font-size:12px">${esc(P.stale_note)}</div>`:'') + ((KAs.fields||[]).length?`<div class="muted" style="font-size:12px">한국거래소 Open API 받은 항목: ${esc(KAs.fields.join(', '))}${KAs.day?` · 최근 ${esc(KAs.day)}`:''}</div>`:'') + `</div>`;

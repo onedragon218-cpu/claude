@@ -1510,7 +1510,7 @@ class T(unittest.TestCase):
                 rows.append({"basDt": "20261216", "idxNm": "코스피 200", "clpr": "999"})
                 return rows
             base = {"ecos": e, "ecos_at": "2026-12-18 14:00:00", "ecos_keys": sorted(market.SERIES), "fg_at": "2026-12-18 14:00:00",
-                    "fg_years": {"2025": {"pbr": 1.3, "equity": 1.0}}}
+                    "fg_years": {"2025": {"pbr": 1.3, "equity": 1.0}}, "eq": {"years": {}, "at": "2026-12-18 14:00:00"}}
             seen = {}
             class R:
                 def __init__(s, b): s.b = b
@@ -1568,7 +1568,8 @@ class T(unittest.TestCase):
         config.DATA_DIR = tempfile.mkdtemp()
         try:
             market.save({"ecos_at": "2026-12-18 09:00:00", "ecos_keys": sorted(market.SERIES), "ecos": {k: {} for k in market.SERIES},
-                         "fg_at": "2026-12-18 09:00:00", "dg_daily": {"2026-12-16": {"close": 1.0}}, "dg_at": "2026-12-18 14:00:00"})
+                         "fg_at": "2026-12-18 09:00:00", "dg_daily": {"2026-12-16": {"close": 1.0}}, "dg_at": "2026-12-18 14:00:00",
+                         "eq": {"years": {}, "at": "2026-12-18 09:00:00"}})
             def boom(*a, **k):
                 raise AssertionError("거래소 Open API 호출됨")
             with mock.patch.object(market, "krx_api_key", lambda: "k"), mock.patch.object(market, "datagokr_key", lambda: "g"), \
@@ -1576,6 +1577,60 @@ class T(unittest.TestCase):
                 r = market.refresh(None, now=dt.datetime(2026, 12, 18, 15, 0))
                 self.assertNotIn("krx_api", r)
                 self.assertIn("쉬는 중", market._krx_status(market.load())["note"])
+        finally:
+            config.DATA_DIR = old
+
+    def test_market_past_pbr_equity(self):
+        """과거 PBR(2026-12-18): 연말 코스피 상장 목록 × 기업재무정보 총자본(연결 우선) 합계, 하루 1개 연도, FnGuide 검산(±5%) 통과 때만 월별 PBR"""
+        import datetime as dt, json as _j, urllib.parse as up
+        from unittest import mock
+        from analyzer import market
+        old = config.DATA_DIR
+        config.DATA_DIR = tempfile.mkdtemp()
+        try:
+            A, B, C, D = "1101110000001", "1101110000002", "1101110000003", "1101110000004"
+            listed = {"20251230": [("KOSPI", A), ("KOSPI", A), ("KOSPI", B), ("KOSPI", C), ("KOSDAQ", D)],
+                      "20241230": [("KOSPI", A), ("KOSPI", B)], "20231229": [("KOSPI", A)]}
+            fin = {"2025": [(A, "연결요약재무제표", 900e12), (A, "별도요약재무제표", 500e12), (B, "별도요약재무제표", 100e12), (D, "연결요약재무제표", 7e12)],
+                   "2024": [(A, "연결요약재무제표", 800e12), (B, "별도요약재무제표", 100e12)], "2023": [(A, "연결요약재무제표", 700e12)]}
+            calls = []
+            class R:
+                def __init__(s, b): s.b = b
+                def read(s): return s.b
+                def __enter__(s): return s
+                def __exit__(s, *a): return False
+            def fake(req, timeout=0):
+                u = up.urlparse(req.full_url); q = dict(up.parse_qsl(u.query)); calls.append(u.path.split("/")[-1])
+                if "getItemInfo" in u.path:
+                    items = [{"basDt": q["basDt"], "mrktCtg": m, "crno": c, "corpNm": c} for m, c in listed.get(q["basDt"], [])]
+                    total = len(items)
+                else:
+                    allr = [{"crno": c, "fnclDcdNm": k, "enpTcptAmt": str(v), "basDt": q["bizYear"] + "1231"} for c, k, v in fin.get(q["bizYear"], [])]
+                    total = len(allr) and 15000                              # 2쪽짜리로 보이게
+                    items = allr if q["pageNo"] == "1" else []
+                body = {"response": {"header": {"resultCode": "00"}, "body": {"totalCount": total, "items": {"item": items} if items else ""}}}
+                return R(_j.dumps(body).encode())
+            d = {"ecos": {"cap": {"202312": 0.7e12 * 0.9 / 1000 * 1000, "202412": 900e12 * 1.0 / 1000, "202512": 1000e12 * 1.3 / 1000,
+                                  "202601": 1000e12 * 1.4 / 1000, "202511": 900e12 * 1.2 / 1000}},
+                 "fg_years": {"2024": {"pbr": 1.02}, "2025": {"pbr": 1.28}}}
+            now = dt.datetime(2026, 12, 18, 15, 0)
+            with mock.patch.object(market.urllib.request, "urlopen", fake):
+                m1 = market.eq_step(d, "k", now)
+                self.assertIn("2025년 받음: 코스피 3곳 중 2곳", m1)               # 우선주 중복은 한 법인, C는 재무 없음, D는 코스닥
+                self.assertEqual(d["eq"]["years"]["2025"]["equity"], 1000e12)  # A 연결 900조 + B 별도 100조
+                self.assertEqual(calls.count("getSummFinaStat_V2"), 2)        # 15,000건 → 2쪽
+                market.eq_step(d, "k", now); market.eq_step(d, "k", now)
+                self.assertEqual(d["eq"]["years"]["2023"]["listed_day"], "20231229")   # 12-30은 토요일
+                self.assertIn("여기까지", market.eq_step(d, "k", now))          # 2022 없음
+                self.assertEqual(d["eq"]["earliest"], 2022)
+                self.assertEqual(market.eq_step(d, "k", now), "할 일 없음")
+            chk = market.eq_check(d)
+            self.assertTrue(chk["ok"], chk)
+            ser = market.eq_pbr_series(d)
+            self.assertAlmostEqual(ser["202512"], 1.3); self.assertAlmostEqual(ser["202601"], 1.4)
+            self.assertAlmostEqual(ser["202511"], 900e12 * 1.2 / 900e12)          # 1~11월은 전년 말 자본
+            d["fg_years"]["2025"]["pbr"] = 1.5                                    # FnGuide와 13% 차이 → 쓰지 않음
+            self.assertFalse(market.eq_check(d)["ok"]); self.assertEqual(market.eq_pbr_series(d), {})
         finally:
             config.DATA_DIR = old
 
