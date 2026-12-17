@@ -1373,6 +1373,65 @@ class T(unittest.TestCase):
         self.assertEqual(p["items"][1]["name"], "나이스정보통신 PG"); self.assertAlmostEqual(p["items"][1]["pct"], 55.84, 1)
         self.assertIsNone(M.product_mix(prod.replace("146,816", "100,000"), 1001610442000.0)[0])   # 품목 합 ≠ 합계
 
+    def test_market_temperature(self):
+        """시장 온도(2026-12-17): FnGuide KOSPI 줄 읽기, 자국 위치·판정, PER 계단, 지금 PBR 두 방법, 거래소 파일 검산"""
+        import math
+        from analyzer import market
+        old = config.DATA_DIR
+        config.DATA_DIR = tempfile.mkdtemp()
+        try:
+            sec = ('x secAnal2: {"header":[{"ID":"FY_1","NM":"2024<br />(연결)"},{"ID":"FY_0","NM":"2025<br />(연결)"}],'
+                   '"data":[{"LVL":"1","NM":"삼성전자","FY_1":"0.92","FY_0":"1.87"},{"LVL":"1","NM":"KOSPI","FY_1":"0.81","FY_0":"1.30"},'
+                   '{"LVL":"2","NM":"    보통주시가총액(기말)","FY_1":"18922876.80","FY_0":"33596706.79"},'
+                   '{"LVL":"2","NM":"    순자산","FY_1":"23369892.00","FY_0":"25913032.31"}]}, '
+                   'secAnal1: {"header":[{"ID":"FY_0","NM":"2025<br />(연결)"}],"data":[{"LVL":"1","NM":"KOSPI","FY_0":"15.45"},'
+                   '{"LVL":"2","NM":"    순이익 (지배)","FY_0":"2175652.27"}]}, z')
+            fy = market.parse_fg_sector(sec)
+            self.assertEqual(fy[2025]["pbr"], 1.30)
+            self.assertEqual(fy[2025]["equity"], 25913032.31)
+            self.assertEqual(fy[2024]["pbr"], 0.81)
+            self.assertNotIn("pbr", {k: v for k, v in fy[2025].items() if v == 1.87})
+            snap = 'snpSector : {"header":{"VAL1":"삼성전자","VAL4":"코스피 "},"data":[{"NAME_S":"시가총액","VAL1":"1","VAL4":"41326470.95"}]}, a'
+            self.assertEqual(market.parse_fg_snapshot(snap), 41326470.95)
+            # 월 자료 120개월: 지수는 오르고(가격 뜨거움), PER은 바닥(가치 차가움) → 신호 엇갈림
+            ms = [f"{2016 + i // 12}{i % 12 + 1:02d}" for i in range(120)]
+            close = {m: round(1000 * math.exp(0.0002 * i * i), 2) for i, m in enumerate(ms)}   # 갈수록 빨리 오름(마지막 달 +4.9%)
+            per = {m: 15.0 - (5 if i == 119 else 0) + (i % 7) * 0.1 for i, m in enumerate(ms)}
+            dy = {m: 2.0 for m in ms}
+            rate = {m: 3.0 for m in ms}
+            to = {m: 20.0 + (i % 10) for i, m in enumerate(ms)}
+            d = {"ecos": {"per": per, "dy": dy, "close": close, "rate": rate, "turnover": to},
+                 "fg_years": {str(k): v for k, v in fy.items()}, "fg_daily": {"2026-12-17": 41326470.95}}
+            s = market.summary(d)
+            self.assertTrue(s["ok"])
+            r = {x["key"]: x for x in s["rows"]}
+            self.assertEqual(r["per"]["pos_all"], 0.4)              # 120개 중 가장 낮음(0 + 0.5) / 120
+            self.assertGreaterEqual(s["axes"]["가격"], 80)
+            self.assertLessEqual(r["per"]["score"], 20)
+            self.assertEqual(s["verdict"], "신호 엇갈림")
+            self.assertTrue(any("PER 계단" in n for n in s["notes"]))
+            self.assertIsNone(r["pbr"]["value"])                     # 거래소 파일 전에는 PBR 위치 없음
+            self.assertEqual(market.position([1] * 59, 1), None)     # 60개월 미만은 내지 않음
+            p = s["pbr"]
+            self.assertEqual(p["a"]["value"], round(41326470.95 / 25913032.31, 3))
+            self.assertIsNone(p["b"])                                # ECOS 2025-12 종가 없음 → ② 없음
+            d["ecos"]["close"]["202512"] = 4214.17
+            d["ecos"]["close"]["202610"] = 5730.74
+            self.assertEqual(market.pbr_now(d)["b"]["value"], round(1.30 * 5730.74 / 4214.17, 3))
+            self.assertTrue(any("시장 배경 참고용" in x for x in market.prompt_lines(d)))
+            # 거래소 파일(cp949): 연말 PBR이 FnGuide와 맞으면 넣고, 코스닥처럼 다르면 거부
+            csv_ok = '"일자","종가","PER","선행 PER","PBR","배당수익률"\n"2025/12/30","4,214.17","17.56","-","1.31","1.30"\n"2024/12/30","2,399.49","12.66","-","0.83","2.06"\n'
+            res = market.import_krx(csv_ok.encode("cp949"), "kospi.csv", d=d)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["months"], 2)
+            bad = csv_ok.replace('"1.31"', '"3.10"')
+            res = market.import_krx(bad.encode("cp949"), "kosdaq.csv", d=d)
+            self.assertFalse(res["ok"])
+            self.assertIn("2025", res["why"])
+            self.assertFalse(market.import_krx(b"a,b\n1,2\n", "x.csv", d=d)["ok"])
+        finally:
+            config.DATA_DIR = old
+
     def test_source_diagnose_kiwoom_8050_and_ssl(self):
         """2026-12-10: 키움 8050이 성공과 섞이면 'IP가 번갈아 바뀜', 어느 시각부터 계속이면 'IP가 바뀜' · 인증서 오류 시각에 다른 출처가 정상이면 그 사이트 쪽"""
         import datetime as _dt
@@ -2358,9 +2417,10 @@ class T(unittest.TestCase):
             def fake_payload(c, code, by=None, **kw):
                 called.append(code)
                 pcache.get("x", None, lambda: 1, pcache.signature(c))
-            from analyzer import sourcehealth
+            from analyzer import market, sourcehealth
             with mock.patch.object(db, "connect", lambda p=None: sqlite3_connect(path)), mock.patch.object(_r, "payload", fake_payload), \
-                    mock.patch.object(sourcehealth, "run_canary", lambda c, force=False: {}):
+                    mock.patch.object(sourcehealth, "run_canary", lambda c, force=False: {}), \
+                    mock.patch.object(market, "refresh", lambda c=None, force=False, now=None: {}):
                 st = {}
                 self.assertFalse(server.warm_once(st))          # 처음 본 서명 → 1분 더 지켜봄
                 self.assertTrue(server.warm_once(st))           # 그대로 → 미리 계산

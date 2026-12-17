@@ -293,6 +293,10 @@ class H(BaseHTTPRequestHandler):
                     return self._send(200, json.dumps({"error": str(e)}, ensure_ascii=False), "application/json")
                 r["hybrid"] = db.hybrid_list(conn, code)
                 return self._send(200, json.dumps(r, ensure_ascii=False), "application/json")
+            if u.path == "/api/market":
+                # 화면 위 '시장 온도'(2026-12-17): 저장된 자료로만 계산(받기는 하루 한 번 배경에서)
+                from . import market
+                return self._send(200, json.dumps(market.summary(), ensure_ascii=False), "application/json")
             if u.path == "/api/hybrid":
                 code = (q.get("code") or [""])[0].strip().upper()
                 return self._send(200, json.dumps({"rows": db.hybrid_list(conn, code)}, ensure_ascii=False), "application/json")
@@ -371,6 +375,26 @@ class H(BaseHTTPRequestHandler):
             conn = db.connect()
             try:
                 res = sourcehealth.run_canary(conn, force=True)
+                conn.commit()
+            finally:
+                conn.close()
+            return self._send(200, json.dumps({"result": res}, ensure_ascii=False), "application/json")
+        if u.path in ("/api/market/refresh", "/api/market/import"):
+            # 시장 온도: 지금 다시 받기 / 거래소 CSV 가져오기(사용자가 직접 내려받은 파일 · PC에서만)
+            from . import lan, market
+            if not lan.is_local(self.client_address[0]):
+                self._drain()
+                return self._send(403, json.dumps({"error": "PC에서만 할 수 있습니다"}, ensure_ascii=False), "application/json")
+            if u.path == "/api/market/import":
+                n = int(self.headers.get("Content-Length") or 0)
+                if n <= 0 or n > 20_000_000:
+                    return self._send(400, json.dumps({"error": "파일이 비었거나 너무 큽니다(20MB까지)"}, ensure_ascii=False), "application/json")
+                raw = self.rfile.read(n)
+                res = market.import_krx(raw, (q.get("name") or [""])[0])
+                return self._send(200, json.dumps({"result": res}, ensure_ascii=False), "application/json")
+            conn = db.connect()
+            try:
+                res = market.refresh(conn, force=True)
                 conn.commit()
             finally:
                 conn.close()
@@ -854,6 +878,13 @@ def warm_once(state):
             from . import sourcehealth
             sourcehealth.run_canary(conn)
             s = pcache.signature(conn)
+        except Exception:      # noqa: BLE001
+            pass
+        try:                               # 시장 온도 자료(ECOS·FnGuide, 하루 한 번 · 실패하면 2시간 뒤 다시)
+            from . import market
+            if market.refresh(conn):
+                conn.commit()
+                s = pcache.signature(conn)
         except Exception:      # noqa: BLE001
             pass
         stable, state["last"] = s == state.get("last"), s

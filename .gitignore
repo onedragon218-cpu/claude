@@ -4,3 +4,4 @@ data/logs/
 data/cache/
 data/analyzer.db-wal
 data/analyzer.db-shm
+data/market.json

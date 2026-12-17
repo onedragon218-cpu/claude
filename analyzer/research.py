@@ -1245,6 +1245,15 @@ def short_why(why):
     return first + (" (화면 글의 가격·적정가·지표 숫자는 생략 — 같은 값이 자료 1과 머리말에 있음)" if len(first) < len(why) else "")
 
 
+def _market_lines():
+    """자료 3(2026-12-17): 코스피 시장 온도 몇 줄 — 저장된 자료로만(받기는 배경에서). 실패해도 요청문은 만든다"""
+    try:
+        from . import market
+        return market.prompt_lines()
+    except Exception as e:      # noqa: BLE001
+        return [f"- [미수집] 시장 온도 계산 실패: {type(e).__name__}"]
+
+
 def build_v43(conn, code, P, tab="P", why="", today=None):
     """반환: dict(version, parts=[통합 조사 요청, 통합 대조]) — 같은 요청문을 AI 3개에, 답을 통합 대조 1개에"""
     from . import factsheet as fs
@@ -1278,7 +1287,8 @@ def build_v43(conn, code, P, tab="P", why="", today=None):
          "(같은 글을 AI 3개 — 또는 같은 AI의 새 대화 3번 — 에 각각 붙여 넣고, 답을 '통합 대조'에 붙입니다)", "",
          head, "",
          "## 자료 1. 앱이 이미 아는 사실 (다시 찾지 않아도 됨 · 원문과 다르면 장부의 '앱 값' 칸과 함께 적을 것)"] + k["lines"] + [
-         "", "## 자료 2. 이 회사가 뽑힌 이유", f"- 화면 {TABS[tab]}: {sw or '(화면에서 이유를 받지 못함)'}", ""] + qblock + [
+         "", "## 자료 2. 이 회사가 뽑힌 이유", f"- 화면 {TABS[tab]}: {sw or '(화면에서 이유를 받지 못함)'}", "",
+         "## 자료 3. 시장 온도 (참고 · 판정에 쓰지 않음 · C절 배경용)"] + _market_lines() + [""] + qblock + [
          "", crit.replace("## 판정 기준 (앱 제공 · 바꾸지 말 것)", "## 판정 기준 (앱 제공 · 바꾸지 말 것 · 이 답에서는 참고만 — 판정은 통합 대조에서)"), "",
          "(이 글은 재무분석 앱이 만든 조사 요청입니다 · 숫자 기준일은 각 줄에 적힘 · 리서치 참고자료이며 투자자문이 아님)"]
     follow = FOLLOW43.format(tab=tab, code=code, date=date, name=name)

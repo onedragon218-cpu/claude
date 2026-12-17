@@ -135,6 +135,7 @@ code{background:var(--surface-2);padding:1px 5px;border-radius:4px;font-size:12.
   <div class="sub" id="subtitle"></div>
   <div id="recent" class="row" style="gap:6px;align-items:center;flex-wrap:wrap;margin-top:8px"></div>
 </header>
+<div id="mktbar" style="max-width:1200px;margin:10px auto 0;padding:0 16px;display:none"></div>
 <div id="riskbar" style="max-width:1200px;margin:10px auto 0;padding:0 16px;display:none"></div>
 <div id="rfbar" style="max-width:1200px;margin:10px auto 0;padding:0 16px;display:none"></div>
 <div id="srcalarm"></div>
@@ -2935,6 +2936,50 @@ document.addEventListener('click', async e => { if (!e.target.closest('#b-canary
     $('#b-canarymsg').innerHTML = Object.entries(j.result||{}).map(([k,v])=>`${esc(k)} ${v?'<b style="color:var(--good)">정상</b>':'<b style="color:var(--bad)">실패</b>'}`).join(' · ') + ' — 3초 뒤 화면을 새로 읽습니다';
     setTimeout(()=>location.reload(), 3000); }
   catch(err){ $('#b-canarymsg').textContent = '실패: ' + err.message; b.disabled = false; } });
+// 시장 온도(2026-12-17): 코스피가 자기 과거 대비 어디쯤인지 — 화면 위 한 줄, 누르면 펼침. 매매 신호가 아님
+async function loadMarket(){
+  if (!SERVED) return;
+  try { const r = await fetch('/api/market'); const j = await r.json(); if (j.error) throw new Error(j.error); renderMarket(j); }
+  catch(e){ $('#mktbar').style.display=''; $('#mktbar').innerHTML = `<div class="warnbox" style="margin:0"><b>시장 온도</b> — 불러오지 못함: ${esc(e.message)}</div>`; } }
+function renderMarket(M){
+  const el = $('#mktbar'); el.style.display='';
+  const col = {'과열':'var(--bad)','냉각':'var(--info)','적정':'var(--good)','신호 엇갈림':'var(--warn)'};
+  const f2 = v => v==null ? '–' : Number(v).toLocaleString('ko-KR',{maximumFractionDigits:2});
+  const pos = v => v==null ? '<span class="muted">–</span>' : `${Math.round(v)}`;
+  const P = M.pbr||{};
+  const pbrTxt = [P.b, P.a].filter(Boolean).map(x=>`<b>${f2(x.value)}배</b> <span class="muted">(${esc(x.asof)} · 계산: ${esc(x.formula)})</span>`).join('<br>');
+  const pbrBlock = `<div style="margin-top:8px"><b>PBR</b> — 연말(FnGuide, 보통주 시가총액 ÷ 지배 순자산): ${(P.years||[]).map(([y,v])=>`${y} ${f2(v)}`).join(' · ')||'<span class="muted">미수집</span>'}` +
+    (pbrTxt?`<br>지금(계산): ${pbrTxt}`:'') + (P.stale_note?`<div class="muted" style="font-size:12px">${esc(P.stale_note)}</div>`:'') + `</div>`;
+  const km = M.krx_meta;
+  const tools = `<div style="margin-top:8px"><button id="mkt-ref" title="ECOS·FnGuide에서 지금 다시 받습니다">지금 다시 받기</button> ` +
+    `<label style="display:inline-flex;flex-direction:row;gap:6px;align-items:center"><button id="mkt-impbtn" title="한국거래소 정보데이터시스템에서 직접 로그인해 내려받은 코스피 'PER/PBR/배당수익률' CSV를 넣습니다(PBR 과거 위치용)">거래소 파일 가져오기</button><input type="file" id="mkt-file" accept=".csv,text/csv" style="display:none"></label> ` +
+    `<span class="muted" id="mkt-msg"></span>` +
+    (km?`<div class="muted" style="font-size:12px">거래소 파일: ${esc(km.file||'')} · ${esc(km.at||'')} · 검산 ${esc((km.check||[]).join(' / '))}</div>`:'') + `</div>`;
+  if (!M.ok){
+    el.innerHTML = `<details class="warnbox" style="margin:0"><summary style="cursor:pointer"><b>시장 온도</b> · 코스피 — <span class="muted">${esc(M.why||'자료 없음')}</span></summary>${pbrBlock}${M.fg_note?`<div class="muted">FnGuide: ${esc(M.fg_note)}</div>`:''}${tools}</details>`;
+    return; }
+  const ax = Object.entries(M.axes||{}).map(([k,v])=>`${esc(k)} ${Math.round(v)}`).join(' · ');
+  const rows = (M.rows||[]).map(r=>`<tr><td class="l">${esc(r.axis)}</td><td class="l">${esc(r.name)}</td><td>${r.value==null?'<span class="muted">–</span>':f2(r.value)+esc(r.unit)}</td>` +
+    `<td>${pos(r.pos_all)}</td><td>${pos(r.pos_10y)}</td><td><b>${pos(r.score)}</b></td><td class="l muted" style="white-space:normal;font-size:12px">${esc(r.asof||'')}${r.since?` · ${esc(r.since)}~ ${r.n}개월`:''} · ${esc(r.src)}${r.why?` · ${esc(r.why)}`:''}${r.stale?' · 최근 달 값 없음':''}</td></tr>`).join('');
+  el.innerHTML = `<details class="warnbox" style="margin:0;border-left-color:${col[M.verdict]||'var(--warn)'}"><summary style="cursor:pointer"><b>시장 온도</b> · 코스피 ${esc(M.asof)} 월말 — <b style="color:${col[M.verdict]||'inherit'}">${esc(M.verdict)}</b> <span class="muted">(${ax} · 100에 가까울수록 자기 과거 대비 뜨거움 · 눌러서 자세히)</span></summary>` +
+    `<div class="tablewrap" style="margin-top:8px"><table><tr><th class="l">축</th><th class="l">지표</th><th>값</th><th>전체 기간 위치</th><th>최근 10년 위치</th><th>온도 점수</th><th class="l">기준·출처</th></tr>${rows}</table></div>` +
+    (M.notes||[]).map(n=>`<div style="font-size:13px;margin-top:4px">• ${esc(n)}</div>`).join('') + pbrBlock +
+    `<div class="muted" style="font-size:12px;margin-top:6px">${esc(M.rule||'')} · 위치 = 그 지표의 과거 월 값 가운데 지금보다 낮은 비율(배당수익률·이익수익률−금리는 낮을수록 뜨거워 100−위치가 점수) · ECOS 받은 때 ${esc(M.ecos_at||'–')} · FnGuide ${esc(M.fg_at||'–')}</div>` + tools + `</details>`;
+}
+document.addEventListener('click', async e => {
+  if (e.target.closest('#mkt-impbtn')){ e.preventDefault(); $('#mkt-file').click(); return; }
+  if (!e.target.closest('#mkt-ref')) return;
+  const b = $('#mkt-ref'); b.disabled = true; $('#mkt-msg').textContent = '받는 중…';
+  try { const r = await fetch('/api/market/refresh', {method:'POST'}); const j = await r.json(); if (j.error) throw new Error(j.error);
+    $('#mkt-msg').textContent = Object.entries(j.result||{}).map(([k,v])=>`${k}: ${v}`).join(' · ') || '오늘 이미 받음'; setTimeout(loadMarket, 1500); }
+  catch(err){ $('#mkt-msg').textContent = '실패: ' + err.message; b.disabled = false; } });
+document.addEventListener('change', async e => { if (e.target.id !== 'mkt-file' || !e.target.files.length) return;
+  const f = e.target.files[0]; $('#mkt-msg').textContent = '가져오는 중…';
+  try { const r = await fetch('/api/market/import?name=' + encodeURIComponent(f.name), {method:'POST', body: await f.arrayBuffer()});
+    const j = await r.json(); if (j.error) throw new Error(j.error); const R = j.result||{};
+    $('#mkt-msg').textContent = R.ok ? `넣음: ${R.n}일 · ${R.months}개월 · ${(R.check||[]).join(' / ')}` : `넣지 않음: ${R.why||''} ${(R.check||[]).join(' / ')}`;
+    if (R.ok) setTimeout(loadMarket, 1500); }
+  catch(err){ $('#mkt-msg').textContent = '실패: ' + err.message; } });
 function renderSources(){
   const S = D.sources; if (!S || S.error){ return; }
   const A = S.alarms||[];
@@ -3274,6 +3319,7 @@ uiEls().forEach(([k, el])=>{
 $('#o-reset').addEventListener('click', ()=>setTimeout(uiSaveAll, 0));   // 기본값으로 되돌리면 그것도 기억
 
 renderAll();
+loadMarket();
 </script>
 </body>
 </html>

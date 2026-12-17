@@ -1,0 +1,456 @@
+"""시장 온도(1단계, 2026-12-17): 코스피 전체가 자기 과거 대비 지금 어디쯤인가 — 냉각 / 적정 / 과열 / 신호 엇갈림.
+
+자료(모두 로그인 없이, 받은 값 그대로 저장 · 계산값은 계산값으로 표시):
+- 한국은행 ECOS 901Y014 「주식시장(월,년)」(원자료 한국거래소, 공식): 코스피 PER(1110000)·배당수익률(1100000)·종가(1070000)·
+  시가총액(1040000)·상장주식 회전율(1090000). 월 자료, 보통 1~1.5개월 늦음. 키는 국고채 금리와 같은 ECOS 키(rates.api_key).
+- ECOS 902Y023 「주요국제금리」 장기금리(IRLT) 한국(KOR)(원자료 OECD, 공식) — 이익수익률 − 장기금리 계산용.
+- FnGuide 기업정보 '업종 분석'(wcomp.fnguide.com/CompanyInfo/SectorAnalysis?cmp_cd=005930, 정보업체) 의 KOSPI 줄:
+  최근 5개 연말 PBR·보통주 시가총액(기말)·지배 순자산·PER·지배 순이익. 화면 정의: PBR = 보통주 시가총액 ÷ 지배 순자산.
+  같은 회사 Snapshot(snpSector)의 '코스피' 시가총액(전일자) — 지금 PBR 계산(①)용.
+- (선택) 한국거래소 정보데이터시스템에서 사용자가 직접 로그인해 내려받은 '지수 PER/PBR/배당수익률' CSV — 긴 PBR 과거용.
+  앱은 로그인하지 않는다. 겹치는 연말 PBR을 FnGuide 값과 대조해 엉뚱한 파일(코스닥 등)은 거부한다.
+
+계산(화면에 '계산' 표시):
+- 자국 위치 = 그 지표의 과거 월 값 가운데 지금 값보다 낮은 비율(0~100, 같은 값은 절반). 60개월 미만이면 내지 않음.
+- 온도 점수 = '뜨거운 쪽'이 100이 되게 맞춘 위치(배당수익률·이익수익률−금리는 낮을수록 뜨거움 → 100 − 위치).
+- 축 점수 = 축 안 지표 점수의 평균. 판정: 80 이상 축 2개 이상(20 이하 없음) 과열 / 20 이하 축 2개 이상(80 이상 없음) 냉각 /
+  80 이상과 20 이하가 함께 있으면 신호 엇갈림 / 나머지 적정. 매매 신호가 아니라 '지금 위치' 표시다.
+- PER 계단: 지수가 5% 안에서 움직였는데 PER이 25% 넘게 바뀐 달 = 이익 기준(분모) 교체로 보임 → 표시만.
+- 지금 PBR ① = FnGuide 전일 시가총액 ÷ 최근 연말 지배 순자산 / ② = 최근 연말 PBR × (ECOS 최근 월 코스피 ÷ 그해 12월 코스피).
+"""
+import csv
+import datetime as dt
+import io
+import json
+import os
+import re
+import urllib.request
+
+from . import config
+
+VERSION = 1
+UA = "corp-analyzer/1.0 (personal research; github.com/onedragon218-cpu/claude)"
+FG_SECTOR = "https://wcomp.fnguide.com/CompanyInfo/SectorAnalysis?cmp_cd=005930"
+FG_SNAP = "https://wcomp.fnguide.com/CompanyInfo/Snapshot?cmp_cd=005930"
+ECOS = "https://ecos.bok.or.kr/api/StatisticSearch/{key}/json/kr/1/1000/{stat}/M/{start}/{end}/{items}"
+SERIES = {   # 이름 → (통계표, 항목 경로, 시작 월, 설명)
+    "per": ("901Y014", "1110000", "200401", "코스피 PER(배)"),
+    "dy": ("901Y014", "1100000", "200401", "코스피 배당수익률(%)"),
+    "close": ("901Y014", "1070000", "200002", "코스피 종가"),
+    "cap": ("901Y014", "1040000", "200501", "코스피 시가총액(천원)"),
+    "turnover": ("901Y014", "1090000", "200501", "코스피 상장주식 회전율(%)"),
+    "rate": ("902Y023", "IRLT/KOR", "199101", "한국 장기금리(%)"),
+}
+MIN_HIST = 60          # 자국 위치를 내는 최소 월 수
+HOT, COLD = 80, 20
+RETRY_H = 2            # 받기 실패 뒤 다시 시도까지(시간)
+FG_TOL = 0.20          # 거래소 파일 연말 PBR vs FnGuide 연말 PBR 허용 차이(정의가 조금 달라 넉넉히)
+
+
+def path():
+    return os.path.join(config.DATA_DIR, "market.json")
+
+
+def load():
+    try:
+        with open(path(), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save(d):
+    os.makedirs(config.DATA_DIR, exist_ok=True)
+    tmp = path() + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(d, f, ensure_ascii=False, indent=0)
+    os.replace(tmp, path())
+
+
+def _num(v):
+    if v is None:
+        return None
+    s = str(v).replace(",", "").strip()
+    if s in ("", "-", "N/A", "–"):
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+# ---------------------------------------------------------------- 받기
+def fetch_ecos(key, today=None):
+    """→ {이름: {YYYYMM: 값}}. 실패는 예외(주소에 키가 있으므로 메시지에 주소를 넣지 않음)"""
+    from .rates import _rows
+    today = today or dt.date.today()
+    end = today.strftime("%Y%m")
+    out = {}
+    for name, (stat, items, start, _) in SERIES.items():
+        rows = _rows(ECOS.format(key=key, stat=stat, start=start, end=end, items=items))
+        out[name] = {r["TIME"]: float(r["DATA_VALUE"]) for r in rows
+                     if r.get("DATA_VALUE") not in (None, "") and re.fullmatch(r"\d{6}", str(r.get("TIME", "")))}
+    return out
+
+
+def _get(url, referer=None, tries=2):
+    import time
+    req = urllib.request.Request(url, headers={"User-Agent": UA, **({"Referer": referer} if referer else {})})
+    for i in range(tries):           # 접속이 잠깐 끊기는 일이 있어 한 번 더(2026-12-17 개발 환경에서 확인)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return r.read().decode("utf-8", "replace")
+        except OSError:
+            if i == tries - 1:
+                raise
+            time.sleep(3)
+
+
+def _js_obj(text, name):
+    """페이지 스크립트 안 'name : {...}' JSON 하나"""
+    m = re.search(re.escape(name) + r"\s*:\s*", text)
+    if not m:
+        return None
+    try:
+        return json.JSONDecoder().raw_decode(text[m.end():])[0]
+    except ValueError:
+        return None
+
+
+def parse_fg_sector(text):
+    """FnGuide 업종 분석 화면 → {연도: {'pbr','cap','equity','per','ni'}} (KOSPI 줄, 단위 억원·배)"""
+    out = {}
+    for name, ratio, lv2 in (("secAnal2", "pbr", {"보통주시가총액(기말)": "cap", "순자산": "equity"}),
+                             ("secAnal1", "per", {"보통주시가총액(기말)": "cap", "순이익 (지배)": "ni"})):
+        d = _js_obj(text, name)
+        if not d:
+            continue
+        years = {}
+        for h in d.get("header") or []:
+            m = re.match(r"(20\d\d)", str(h.get("NM") or ""))
+            if m:
+                years[h["ID"]] = int(m.group(1))
+        cur = None
+        for r in d.get("data") or []:
+            nm = str(r.get("NM") or "").strip()
+            if str(r.get("LVL")) == "1":
+                cur = nm
+                if nm.upper() == "KOSPI":
+                    for fid, y in years.items():
+                        v = _num(r.get(fid))
+                        if v is not None:
+                            out.setdefault(y, {})[ratio] = v
+                continue
+            if cur and cur.upper() == "KOSPI" and nm in lv2:
+                for fid, y in years.items():
+                    v = _num(r.get(fid))
+                    if v is not None:
+                        out.setdefault(y, {})[lv2[nm]] = v
+    return out
+
+
+def parse_fg_snapshot(text):
+    """Snapshot snpSector → 코스피 시가총액(억원, 전일자) 또는 None"""
+    d = _js_obj(text, "snpSector")
+    if not d:
+        return None
+    col = next((k for k, v in (d.get("header") or {}).items() if str(v).strip() == "코스피"), None)
+    if not col:
+        return None
+    row = next((r for r in d.get("data") or [] if str(r.get("NAME_S") or "").strip() == "시가총액"), None)
+    return _num(row.get(col)) if row else None
+
+
+def refresh(conn=None, force=False, now=None):
+    """하루 한 번 ECOS·FnGuide를 다시 받아 market.json 에 저장. 반환: {'ecos': 결과, 'fnguide': 결과}"""
+    from . import db, rates
+    now = now or dt.datetime.now()
+    today = now.date().isoformat()
+    d = load()
+    res = {}
+    recent = lambda k: (d.get(k) or "") > (now - dt.timedelta(hours=RETRY_H)).isoformat(" ", "seconds")
+    if force or (d.get("ecos_at", "")[:10] != today and not recent("ecos_try")):
+        d["ecos_try"] = now.isoformat(" ", "seconds")
+        key = rates.api_key()
+        if not key:
+            res["ecos"] = "ECOS 키 없음(국고채 금리와 같은 키) — 코스피 PER·배당·금리를 받지 못함"
+            d["ecos_note"] = res["ecos"]
+        else:
+            try:
+                e = fetch_ecos(key, now.date())
+                n = sum(len(v) for v in e.values())
+                if not e.get("per") or not e.get("close"):
+                    raise RuntimeError("ECOS 응답에 코스피 PER·종가가 없음")
+                d["ecos"], d["ecos_at"], d["ecos_note"] = e, now.isoformat(" ", "seconds"), None
+                res["ecos"] = f"성공 {n}건"
+                if conn is not None:
+                    db.log_fetch(conn, "market_ecos", "KOSPI", None, 1, n)
+            except Exception as ex:      # noqa: BLE001
+                res["ecos"] = f"실패: {type(ex).__name__}: {str(ex)[:160]}"
+                d["ecos_note"] = res["ecos"]
+                if conn is not None:
+                    db.log_fetch(conn, "market_ecos", "KOSPI", None, 0, 0, res["ecos"])
+    if force or (d.get("fg_at", "")[:10] != today and not recent("fg_try")):
+        d["fg_try"] = now.isoformat(" ", "seconds")
+        try:
+            yrs = parse_fg_sector(_get(FG_SECTOR))
+            if not any("pbr" in v and "equity" in v for v in yrs.values()):
+                raise RuntimeError("FnGuide 업종 분석 화면에 KOSPI PBR·순자산 줄이 없음(화면 형식이 바뀌었을 수 있음)")
+            d["fg_years"] = {str(k): v for k, v in sorted(yrs.items())}
+            cap = parse_fg_snapshot(_get(FG_SNAP))
+            if cap:
+                daily = d.setdefault("fg_daily", {})
+                daily[today] = cap
+                for k in sorted(daily)[:-800]:
+                    daily.pop(k)
+            d["fg_at"], d["fg_note"] = now.isoformat(" ", "seconds"), None if cap else "Snapshot에서 코스피 시가총액을 못 읽음"
+            res["fnguide"] = f"성공 연말 {len(yrs)}개" + (f" · 전일 시가총액 {cap:,.0f}억" if cap else " · 전일 시가총액 없음")
+            if conn is not None:
+                db.log_fetch(conn, "market_fg", "KOSPI", None, 1, len(yrs))
+        except Exception as ex:      # noqa: BLE001
+            res["fnguide"] = f"실패: {type(ex).__name__}: {str(ex)[:160]}"
+            d["fg_note"] = res["fnguide"]
+            if conn is not None:
+                db.log_fetch(conn, "market_fg", "KOSPI", None, 0, 0, res["fnguide"])
+    if res:
+        save(d)
+    return res
+
+
+# ---------------------------------------------------------------- 거래소 파일(사용자가 직접 내려받은 것)
+def _decode(raw):
+    for enc in ("utf-8-sig", "cp949"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", "replace")
+
+
+def parse_krx_csv(raw):
+    """→ {YYYY-MM-DD: {'per','pbr','dy'}}. 머리글에 PBR이 있는 줄을 찾고, 날짜 칸은 '일자' 또는 날짜 모양"""
+    text = _decode(raw) if isinstance(raw, bytes) else raw
+    rows = list(csv.reader(io.StringIO(text)))
+    hi = next((i for i, r in enumerate(rows) if any(c.strip().upper() == "PBR" for c in r)), None)
+    if hi is None:
+        raise ValueError("파일에 'PBR' 칸이 없음 — 지수 PER/PBR/배당수익률 화면에서 받은 CSV인지 확인")
+    head = [c.strip() for c in rows[hi]]
+    col = lambda *names: next((i for i, c in enumerate(head) if c.replace(" ", "") in names), None)
+    ci, cpbr, cper, cdy = col("일자", "날짜", "기준일"), col("PBR"), col("PER"), col("배당수익률")
+    out = {}
+    for r in rows[hi + 1:]:
+        if not r:
+            continue
+        ds = r[ci].strip() if ci is not None and ci < len(r) else next((c for c in r if re.match(r"\d{4}[./-]\d{1,2}[./-]\d{1,2}", c.strip())), "")
+        m = re.match(r"(\d{4})[./-](\d{1,2})[./-](\d{1,2})", ds.strip())
+        if not m:
+            continue
+        day = f"{m.group(1)}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
+        g = lambda i: _num(r[i]) if i is not None and i < len(r) else None
+        if g(cpbr) is None:
+            continue
+        out[day] = {"pbr": g(cpbr), "per": g(cper), "dy": g(cdy)}
+    if not out:
+        raise ValueError("PBR 값이 있는 날짜 줄을 하나도 못 읽음")
+    return out
+
+
+def import_krx(raw, filename="", d=None, now=None):
+    """거래소 CSV → 검산 후 market.json 'krx' 에 합침. 반환: {'ok', 'n', 'months', 'check', 'why'}"""
+    d = load() if d is None else d
+    try:
+        rows = parse_krx_csv(raw)
+    except ValueError as e:
+        return {"ok": False, "why": str(e)}
+    fy = {int(y): v for y, v in (d.get("fg_years") or {}).items() if v.get("pbr")}
+    checks, bad = [], []
+    for y, v in sorted(fy.items()):
+        dec = [k for k in rows if k.startswith(f"{y}-12-")]
+        if not dec:
+            continue
+        k = max(dec)
+        a, b = rows[k]["pbr"], v["pbr"]
+        ok = abs(a / b - 1) <= FG_TOL
+        checks.append(f"{y}년 말 거래소 {a:.2f} / FnGuide {b:.2f} {'맞음' if ok else '다름'}")
+        if not ok:
+            bad.append(y)
+    if bad:
+        return {"ok": False, "check": checks,
+                "why": f"연말 PBR이 FnGuide 코스피 값과 {int(FG_TOL * 100)}% 넘게 다름({', '.join(map(str, bad))}년) — 코스피 파일이 아니거나 다른 지수일 수 있어 넣지 않음"}
+    k = d.setdefault("krx", {})
+    k.update(rows)
+    d["krx_meta"] = {"file": os.path.basename(filename or "")[:120], "at": (now or dt.datetime.now()).isoformat(" ", "seconds"),
+                     "check": checks or ["겹치는 연말이 없어 FnGuide와 대조하지 못함 — 출처 확인 필요"], "checked": bool(checks)}
+    save(d)
+    return {"ok": True, "n": len(rows), "months": len(_monthly(k)), "check": d["krx_meta"]["check"]}
+
+
+# ---------------------------------------------------------------- 계산
+def _monthly(daily):
+    """{YYYY-MM-DD: {...}} → {YYYYMM: 그달 마지막 날 값}"""
+    out = {}
+    for day in sorted(daily):
+        out[day[:4] + day[5:7]] = daily[day]
+    return out
+
+
+def position(hist, x):
+    """과거 값 목록에서 x보다 낮은 비율(0~100, 같은 값은 절반)"""
+    if x is None or len(hist) < MIN_HIST:
+        return None
+    lo = sum(1 for v in hist if v < x)
+    eq = sum(1 for v in hist if v == x)
+    return round(100 * (lo + 0.5 * eq) / len(hist), 1)
+
+
+def _derived(e):
+    """ECOS 월 자료 → 지표별 {YYYYMM: 값}"""
+    per, dy, close, rate, to = (e.get(k) or {} for k in ("per", "dy", "close", "rate", "turnover"))
+    months = sorted(close)
+    out = {"per": dict(per), "dy": dict(dy), "turnover": dict(to)}
+    out["erp"] = {m: round(100 / per[m] - rate[m], 3) for m in per if m in rate and per[m] > 0}
+    g12, r12, dd = {}, {}, {}
+    for i, m in enumerate(months):
+        c = close[m]
+        if i >= 11:
+            avg = sum(close[x] for x in months[i - 11:i + 1]) / 12
+            g12[m] = round((c / avg - 1) * 100, 2)
+        if i >= 12:
+            r12[m] = round((c / close[months[i - 12]] - 1) * 100, 2)
+        if i >= 59:
+            dd[m] = round((c / max(close[x] for x in months[i - 59:i + 1]) - 1) * 100, 2)
+    out.update(gap12=g12, ret12=r12, dd5y=dd)
+    return out
+
+
+IND = [  # 키, 이름, 축, 뜨거운 쪽(높을수록=True), 단위, 설명
+    ("per", "PER", "가치", True, "배", "ECOS(한국거래소) 월말"),
+    ("pbr", "PBR", "가치", True, "배", "거래소 파일(사용자 가져오기) 월말"),
+    ("dy", "배당수익률", "가치", False, "%", "ECOS(한국거래소) 월말"),
+    ("erp", "이익수익률 − 장기금리", "가치", False, "%p", "계산: 100 ÷ PER − 장기금리(ECOS·OECD)"),
+    ("gap12", "12개월 평균 대비", "가격", True, "%", "계산: 종가 ÷ 최근 12개월 종가 평균 − 1"),
+    ("ret12", "1년 상승률", "가격", True, "%", "계산: 종가 ÷ 12개월 전 종가 − 1"),
+    ("dd5y", "5년 고점 대비", "가격", True, "%", "계산: 종가 ÷ 최근 60개월 최고 종가 − 1"),
+    ("turnover", "상장주식 회전율", "열기", True, "%", "ECOS(한국거래소) 월간"),
+]
+
+
+def per_steps(e, last=24):
+    """지수는 5% 안인데 PER이 25% 넘게 바뀐 달(최근 last개월) → ['2026-09: 18.64→11.40(지수 +0.3%)']"""
+    per, close = e.get("per") or {}, e.get("close") or {}
+    ms = [m for m in sorted(per) if m in close]
+    cut = ms[-last] if len(ms) >= last else (ms[0] if ms else "")
+    out = []
+    for a, b in zip(ms, ms[1:]):
+        dp, dc = per[b] / per[a] - 1, close[b] / close[a] - 1
+        if b >= cut and abs(dp) > 0.25 and abs(dc) < 0.05:
+            out.append(f"{b[:4]}-{b[4:]}: {per[a]:.2f}→{per[b]:.2f}(지수 {dc * 100:+.1f}%)")
+    return out[-3:]
+
+
+def pbr_now(d):
+    """지금 PBR 두 방법(계산). → {'a': {...}|None, 'b': {...}|None, 'years': [(연도, PBR)]}"""
+    fy = {int(y): v for y, v in (d.get("fg_years") or {}).items()}
+    years = [(y, v["pbr"]) for y, v in sorted(fy.items()) if v.get("pbr") is not None]
+    ly = max((y for y, v in fy.items() if v.get("pbr") and v.get("equity")), default=None)
+    out = {"years": years, "a": None, "b": None, "base_year": ly}
+    if ly is None:
+        return out
+    eq, pb = fy[ly]["equity"], fy[ly]["pbr"]
+    daily = d.get("fg_daily") or {}
+    if daily:
+        day = max(daily)
+        cap = daily[day]
+        out["a"] = {"value": round(cap / eq, 3), "asof": f"{day} 받음·전일 기준", "cap": cap, "equity": eq,
+                    "formula": f"FnGuide 전일 코스피 시가총액 {cap:,.0f}억 ÷ {ly}년 말 지배 순자산 {eq:,.0f}억",
+                    "note": "받은 날의 전일 시가총액(보통주만인지 화면에 표시 없음 — ②와 함께 볼 것)"}
+    close = ((d.get("ecos") or {}).get("close") or {})
+    dec = close.get(f"{ly}12")
+    lm = max(close) if close else None
+    if dec and lm and lm > f"{ly}12":
+        out["b"] = {"value": round(pb * close[lm] / dec, 3), "asof": f"{lm[:4]}-{lm[4:]}",
+                    "formula": f"{ly}년 말 PBR {pb:.2f} × (코스피 {lm[:4]}-{lm[4:]} {close[lm]:,.2f} ÷ {ly}-12 {dec:,.2f})",
+                    "note": "지수 비율만큼 시가총액이 움직였다고 본 근사(신규 상장·증자는 무시)"}
+    out["stale_note"] = f"분모는 {ly}년 말 순자산 — 해가 지날수록 실제보다 조금 높게 나옴(올해 이익만큼 순자산이 늘기 때문)"
+    return out
+
+
+def summary(d=None, now=None):
+    """화면·프롬프트용 시장 온도. 자료가 없으면 {'ok': False, 'why'}"""
+    d = load() if d is None else d
+    e = d.get("ecos") or {}
+    if not e.get("per") or not e.get("close"):
+        return {"ok": False, "why": d.get("ecos_note") or "아직 코스피 월 자료(ECOS)를 받지 못함", "pbr": pbr_now(d),
+                "fg_note": d.get("fg_note"), "krx_meta": d.get("krx_meta")}
+    S = _derived(e)
+    krxm = _monthly(d.get("krx") or {})
+    S["pbr"] = {m: v["pbr"] for m, v in krxm.items() if v.get("pbr") is not None}
+    asof = max(e["close"])
+    rows, axes = [], {}
+    for key, name, axis, hot_high, unit, src in IND:
+        ser = S.get(key) or {}
+        cur_m = max((m for m in ser if m <= asof), default=None)
+        if cur_m is None:
+            rows.append({"key": key, "name": name, "axis": axis, "value": None, "unit": unit, "src": src,
+                         "why": "자료 없음" + (" — 거래소 파일을 가져오면 채워짐" if key == "pbr" else "")})
+            continue
+        x = ser[cur_m]
+        hist = [v for m, v in ser.items() if m <= cur_m]
+        h10 = [v for m, v in ser.items() if m <= cur_m and m > f"{int(cur_m[:4]) - 10}{cur_m[4:]}"]
+        p_all, p_10 = position(hist, x), position(h10, x)
+        score = None if p_all is None else (p_all if hot_high else round(100 - p_all, 1))
+        first = min(ser)
+        rows.append({"key": key, "name": name, "axis": axis, "value": x, "unit": unit, "src": src,
+                     "asof": f"{cur_m[:4]}-{cur_m[4:]}", "pos_all": p_all, "pos_10y": p_10, "score": score,
+                     "hot_high": hot_high, "n": len(hist), "since": f"{first[:4]}-{first[4:]}",
+                     "why": None if p_all is not None else f"과거 {len(hist)}개월뿐(60개월 미만) — 위치를 내지 않음",
+                     "stale": cur_m < asof})
+        if score is not None:
+            axes.setdefault(axis, []).append(score)
+    ax = {k: round(sum(v) / len(v), 1) for k, v in axes.items()}
+    hot = [k for k, v in ax.items() if v >= HOT]
+    cold = [k for k, v in ax.items() if v <= COLD]
+    if hot and cold:
+        verdict = "신호 엇갈림"
+    elif len(hot) >= 2:
+        verdict = "과열"
+    elif len(cold) >= 2:
+        verdict = "냉각"
+    else:
+        verdict = "적정"
+    notes = []
+    vs = [(r["name"], r["score"]) for r in rows if r["axis"] == "가치" and r.get("score") is not None]
+    if vs and max(s for _, s in vs) - min(s for _, s in vs) >= 60:
+        hi_, lo_ = max(vs, key=lambda t: t[1]), min(vs, key=lambda t: t[1])
+        notes.append(f"가치 축 안에서도 엇갈림: 뜨거운 쪽 {hi_[0]}({hi_[1]:.0f}), 차가운 쪽 {lo_[0]}({lo_[1]:.0f}) — 이익이나 배당 한쪽만 크게 바뀐 때 생김")
+        if verdict == "적정":
+            verdict = "신호 엇갈림"
+    steps = per_steps(e)
+    if steps:
+        notes.append("PER 계단(지수는 거의 그대로인데 PER만 크게 바뀐 달 — 이익 기준 교체로 보임): " + " · ".join(steps))
+    if len(ax) < 3:
+        notes.append(f"축 {len(ax)}개로만 판정(빠진 축: {', '.join(k for k in ('가치', '가격', '열기') if k not in ax)})")
+    return {"ok": True, "market": "코스피", "asof": f"{asof[:4]}-{asof[4:]}", "verdict": verdict, "axes": ax,
+            "rows": rows, "notes": notes, "pbr": pbr_now(d), "ecos_at": d.get("ecos_at"), "fg_at": d.get("fg_at"),
+            "ecos_note": d.get("ecos_note"), "fg_note": d.get("fg_note"), "krx_meta": d.get("krx_meta"),
+            "rule": f"축 점수 = 지표 '자국 위치'(뜨거운 쪽 100)의 평균 · {HOT} 이상 축 2개 이상 과열 · {COLD} 이하 축 2개 이상 냉각 · "
+                    f"{HOT} 이상 축과 {COLD} 이하 축이 함께 있으면 신호 엇갈림(나머지 '적정'이어도 가치 축 안 지표 차이가 60 이상이면 신호 엇갈림) · 매매 신호가 아님"}
+
+
+def prompt_lines(d=None):
+    """조사 요청(v4.3) '자료 3' 줄들 — 참고만(판정에 쓰지 않음)"""
+    s = summary(d)
+    if not s.get("ok"):
+        return [f"- [미수집] {s.get('why')}"]
+    fmt = lambda r: (f"{r['name']} {r['value']:,.2f}{r['unit']}"
+                     + (f"(과거 {r['since']}~ 대비 위치 {r['pos_all']:.0f}/100)" if r.get("pos_all") is not None else ""))
+    vals = [fmt(r) for r in s["rows"] if r.get("value") is not None]
+    L = [f"- 코스피 {s['asof']} 월말 기준 '{s['verdict']}' (축 점수 " + " · ".join(f"{k} {v:.0f}" for k, v in s["axes"].items())
+         + ", 100에 가까울수록 자기 과거 대비 뜨거움) · 출처 ECOS(한국거래소·OECD) · 계산: 앱",
+         "- " + " / ".join(vals)]
+    p = s["pbr"]
+    if p.get("b") or p.get("a"):
+        L.append("- 지금 PBR(계산): " + " / ".join(f"{x['value']:.2f}배({x['asof']}, {x['formula']})" for x in (p.get("b"), p.get("a")) if x))
+    L += [f"- {n}" for n in s["notes"]]
+    L.append("- 이 절은 시장 배경 참고용. 회사 판정·적정가 계산에 쓰지 말 것.")
+    return L
