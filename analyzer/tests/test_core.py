@@ -1373,6 +1373,32 @@ class T(unittest.TestCase):
         self.assertEqual(p["items"][1]["name"], "나이스정보통신 PG"); self.assertAlmostEqual(p["items"][1]["pct"], 55.84, 1)
         self.assertIsNone(M.product_mix(prod.replace("146,816", "100,000"), 1001610442000.0)[0])   # 품목 합 ≠ 합계
 
+    def test_market_new_series_fetched_without_wait(self):
+        """시장 온도(2026-12-17): 판이 바뀌어 새 ECOS 항목이 생기면 2시간 대기 없이 바로 받는다(그 뒤엔 다시 대기)"""
+        import datetime as dt
+        from unittest import mock
+        from analyzer import market, rates
+        old = config.DATA_DIR
+        config.DATA_DIR = tempfile.mkdtemp()
+        try:
+            now = dt.datetime(2026, 12, 17, 22, 30)
+            old_e = {k: {"202610": 1.0} for k in market.SERIES if k != "tval"}
+            market.save({"ecos": old_e, "ecos_at": "2026-12-17 22:08:24", "ecos_try": "2026-12-17 22:08:24",
+                         "fg_at": "2026-12-17 22:08:24", "fg_try": "2026-12-17 22:08:24"})
+            calls = []
+            def fake(key, today=None):
+                calls.append(1)
+                return {k: {"202610": 1.0} for k in market.SERIES}
+            with mock.patch.object(market, "fetch_ecos", fake), mock.patch.object(rates, "api_key", lambda: "k"), \
+                    mock.patch.object(market, "krx_api_key", lambda: None):
+                market.refresh(None, now=now)
+                self.assertEqual(len(calls), 1)
+                self.assertIn("tval", market.load()["ecos"])
+                market.refresh(None, now=now + dt.timedelta(minutes=5))
+                self.assertEqual(len(calls), 1)      # 같은 판이면 다시 2시간 대기
+        finally:
+            config.DATA_DIR = old
+
     def test_market_temperature(self):
         """시장 온도(2026-12-17): FnGuide KOSPI 줄 읽기, 자국 위치·판정, PER 계단, 지금 PBR 두 방법, 거래소 파일 검산"""
         import math

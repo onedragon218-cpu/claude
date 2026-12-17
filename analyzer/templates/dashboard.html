@@ -2997,7 +2997,7 @@ function renderMarket(M){
     `<div style="font-size:11.5px" class="muted">${r.since}~ ${r.n}개월 중 ${r.pos_all<50?`값이 <b>낮은 쪽 ${Math.max(1,Math.round(r.pos_all))}%</b>`:`값이 <b>높은 쪽 ${Math.max(1,Math.round(100-r.pos_all))}%</b>`}</div>`;
   const ORDER = ['dd5y','ret12','gap12','per','dy','erp','pbr','vturn'];
   const RW = Object.fromEntries((M.rows||[]).map(r=>[r.key, r]));
-  const fmtv = {dd5y: v=>`${v>0?'+':''}${Math.round(v)}%`, ret12: v=>`${v>0?'+':''}${Math.round(v)}%`, per: v=>`${Number(v).toFixed(1)}배`, dy: v=>`${Number(v).toFixed(2)}%`};
+  const fmtv = {dd5y: v=>`${v>0?'+':''}${Math.round(v)}%`, ret12: v=>`${v>0?'+':''}${Math.round(v)}%`, gap12: v=>`${v>0?'+':''}${Number(v).toFixed(1)}%`, per: v=>`${Number(v).toFixed(1)}배`, dy: v=>`${Number(v).toFixed(2)}%`};
   const NM = {dd5y:'고점 대비 (5년 최고 월말)', ret12:'1년 등락', gap12:'12개월 평균 대비', per:'PER', dy:'배당수익률', erp:'이익수익률 − 장기금리', pbr:'PBR', vturn:'거래대금 회전율'};
   const tr = ORDER.filter(k=>RW[k]).map(k => { const r = RW[k];
     const val = r.value==null ? '<span class="muted">–</span>' : (fmtv[k] ? fmtv[k](r.value) : f2(r.value) + esc(r.unit));

@@ -170,8 +170,10 @@ def refresh(conn=None, force=False, now=None):
     res = {}
     recent = lambda k: (d.get(k) or "") > (now - dt.timedelta(hours=RETRY_H)).isoformat(" ", "seconds")
     missing = any(k not in (d.get("ecos") or {}) for k in SERIES) and d.get("ecos")      # 새 항목이 생기면 그날이라도 다시
-    if force or ((missing or d.get("ecos_at", "")[:10] != today) and not recent("ecos_try")):
-        d["ecos_try"] = now.isoformat(" ", "seconds")
+    # 판이 바뀌어 처음 보는 항목이 생기면 2시간 기다리지 않고 바로 한 번 받음(2026-12-17: 거래대금 추가 직후 열기 축이 비던 문제)
+    new_keys = bool(d.get("ecos")) and bool(set(SERIES) - set(d.get("ecos_keys") or []))
+    if force or new_keys or ((missing or d.get("ecos_at", "")[:10] != today) and not recent("ecos_try")):
+        d["ecos_try"], d["ecos_keys"] = now.isoformat(" ", "seconds"), sorted(SERIES)
         key = rates.api_key()
         if not key:
             res["ecos"] = "ECOS 키 없음(국고채 금리와 같은 키) — 코스피 PER·배당·금리를 받지 못함"
@@ -634,7 +636,8 @@ def summary(d=None, now=None):
         cur_m = max((m for m in ser if m <= asof), default=None)
         if cur_m is None:
             rows.append({"key": key, "name": name, "axis": axis, "value": None, "unit": unit, "src": src,
-                         "why": "자료 없음" + (" — 거래소 파일을 가져오면 채워짐" if key == "pbr" else "")})
+                         "why": "자료 없음" + (" — 거래소 파일을 가져오면 채워짐" if key == "pbr" else
+                                             " — ECOS에서 아직 안 받음, [지금 다시 받기]를 누르면 채워짐" if key == "vturn" else "")})
             continue
         x = ser[cur_m]
         hist = [v for m, v in ser.items() if m <= cur_m]
