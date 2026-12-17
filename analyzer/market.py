@@ -264,8 +264,16 @@ def krx_api_day(key, day):
         with urllib.request.urlopen(req, timeout=30) as r:
             d = json.loads(r.read().decode("utf-8", "replace"))
     except urllib.error.HTTPError as e:
+        msg = ""
+        try:      # 거래소가 돌려준 이유(respMsg 등)를 그대로 — 키 값은 응답에 없음
+            body = e.read().decode("utf-8", "replace")[:300]
+            j = json.loads(body) if body.strip().startswith("{") else {}
+            msg = str(j.get("respMsg") or j.get("message") or body).strip()[:120]
+        except Exception:      # noqa: BLE001
+            pass
         if e.code in (401, 403):
-            raise KrxApiError(f"인증 실패({e.code}) — 키가 맞지 않거나 '지수' 서비스 이용 신청이 아직 승인되지 않음") from None
+            raise KrxApiError(f"인증 실패({e.code}) — 키가 맞지 않거나 'KOSPI 시리즈 일별시세정보' 이용 신청이 아직 승인되지 않음"
+                              + (f" · 거래소 응답: {msg}" if msg else "")) from None
         raise KrxApiError(f"HTTP {e.code}") from None
     if not isinstance(d, dict) or "OutBlock_1" not in d:
         raise KrxApiError("응답 형식이 예상과 다름: " + str(d)[:120])
