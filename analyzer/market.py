@@ -216,7 +216,11 @@ def refresh(conn=None, force=False, now=None):
             if conn is not None:
                 db.log_fetch(conn, "market_fg", "KOSPI", None, 0, 0, res["fnguide"])
     xkey = krx_api_key()
-    if xkey and (force or ((d.get("krx_api") or {}).get("at", "")[:10] != today and not recent("krx_try"))):
+    if xkey and today > KRX_API_END:
+        d["krx_api"] = {**(d.get("krx_api") or {}), "error": None, "ended": True,
+                        "note": f"한국거래소 Open API 서비스 종료({KRX_API_END}) — 부르지 않음(지수 종가는 ECOS·FnGuide로 대신)"}
+        res["krx_api"] = "종료"
+    elif xkey and (force or ((d.get("krx_api") or {}).get("at", "")[:10] != today and not recent("krx_try"))):
         d["krx_try"] = now.isoformat(" ", "seconds")
         try:
             res["krx_api"] = refresh_krx_api(d, xkey, now)
@@ -236,6 +240,7 @@ def refresh(conn=None, force=False, now=None):
 # openapi.krx.co.kr 인증키 + '지수' 서비스 이용 신청이 필요. 요청은 키를 머리글(AUTH_KEY)에 넣어 data-dbg.krx.co.kr 로.
 # 주의: 이 개발 환경에서는 접속이 막혀 실제 응답 항목(PER·PBR이 있는지)은 확인하지 못했다 → 받은 항목 이름을 그대로 저장해 화면에 보여 준다.
 KRX_URL = "https://data-dbg.krx.co.kr/svc/apis/idx/kospi_dd_trd?basDd={day}"
+KRX_API_END = "2027-01-29"      # 거래소 공지(2026-12 회원제 변경): Open API는 이날까지, 12-25부터 신규 발급·연장 중단
 KRX_BACKFILL_FROM = "201001"      # Open API 자료 시작(2010년)
 KRX_BACKFILL_PER_RUN = 60         # 하루에 채우는 달 수(약 200개월 → 4일쯤, 하루 호출 한도를 넉넉히 남김)
 
@@ -649,7 +654,8 @@ def headline(rs, asof):
 def _krx_status(d):
     if not krx_api_key():
         return {"note": "한국거래소 Open API 키 없음(설치할 때나 '재무분석 인증키 설정'에서 넣을 수 있음)"}
-    return d.get("krx_api") or {"note": "키 있음 · 아직 받기 전(하루 한 번 배경에서 받음, [지금 다시 받기]로 바로)"}
+    st = d.get("krx_api") or {"note": "키 있음 · 아직 받기 전(하루 한 번 배경에서 받음, [지금 다시 받기]로 바로)"}
+    return {**st, "end": KRX_API_END}
 
 
 def summary(d=None, now=None):

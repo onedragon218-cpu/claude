@@ -1487,6 +1487,26 @@ class T(unittest.TestCase):
         self.assertTrue(L[0].startswith("- 코스피 2026-10 월말"))
         self.assertLessEqual(len(L), 10)
 
+    def test_market_krx_open_api_end(self):
+        """거래소 공지: Open API는 2027-01-29까지 → 그 뒤엔 부르지 않고 '종료'로 표시"""
+        import datetime as dt
+        from unittest import mock
+        from analyzer import market
+        old = config.DATA_DIR
+        config.DATA_DIR = tempfile.mkdtemp()
+        try:
+            market.save({"ecos_at": "2027-02-01 09:00:00", "ecos_keys": sorted(market.SERIES), "ecos": {k: {} for k in market.SERIES},
+                         "fg_at": "2027-02-01 09:00:00", "krx_api": {"error": "실패: 401"}})
+            def boom(*a, **k):
+                raise AssertionError("종료 뒤 호출")
+            with mock.patch.object(market, "krx_api_key", lambda: "k"), mock.patch.object(market, "krx_api_day", boom):
+                r = market.refresh(None, now=dt.datetime(2027, 2, 1, 10, 0))
+                st = market._krx_status(market.load())
+            self.assertEqual(r.get("krx_api"), "종료")
+            self.assertTrue(st["ended"]) ; self.assertIsNone(st["error"]); self.assertIn("서비스 종료", st["note"])
+        finally:
+            config.DATA_DIR = old
+
     def test_market_krx_open_api(self):
         """한국거래소 Open API(2026-12-17): 받은 항목 기록, PBR 없으면 종가만, 있으면 월말 PBR 채우기·FnGuide 대조"""
         import datetime as _dt
