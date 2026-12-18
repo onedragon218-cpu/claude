@@ -550,6 +550,11 @@ def eq_check(d):
         return {"ok": None, "text": "검산 전(FnGuide 연말 PBR과 겹치는 연도를 아직 못 받음)", "rows": rows}
     bad = [(y, c, f) for y, c, f in both if abs(c / f - 1) > EQ_TOL]
     txt = " · ".join(f"{y} {c:.2f} vs {f:.2f}({(c / f - 1) * 100:+.1f}%)" for y, c, f in both)
+    fge = {k: v.get("equity") for k, v in (d.get("fg_years") or {}).items()}
+    eqt = " · ".join(f"{y} {ys[y]['equity'] / 1e12:,.0f}조 vs {fge[y] / 1e4:,.0f}조({(ys[y]['equity'] / (fge[y] * 1e8) - 1) * 100:+.1f}%)"
+                     for y in sorted(ys) if fge.get(y) and ys[y].get("equity"))
+    if eqt:
+        txt += f" / 자본 합계 vs FnGuide 지배 순자산: {eqt}"
     if bad:
         return {"ok": False, "text": f"검산 어긋남(±{EQ_TOL * 100:.0f}% 밖, 쓰지 않음): {txt}", "rows": rows}
     return {"ok": True, "text": f"검산 맞음(FnGuide 연말 PBR과 ±{EQ_TOL * 100:.0f}% 안): {txt}", "rows": rows}
@@ -577,7 +582,8 @@ def _eq_status(d):
         return None
     return {"years": sorted(ys), "note": eq.get("note"), "at": eq.get("at"), "earliest": eq.get("earliest"),
             "check": eq_check(d)["text"] if ys else None,
-            "cover": {y: f"{v['n_hit']}/{v['n_kospi']}" for y, v in ys.items()}}
+            "cover": {y: f"{v['n_hit']}/{v['n_kospi']}" for y, v in ys.items()},
+            "missing": {y: v.get("missing") or [] for y, v in ys.items()}}
 
 
 def _pbr_why(d):
