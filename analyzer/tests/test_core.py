@@ -1580,69 +1580,86 @@ class T(unittest.TestCase):
         finally:
             config.DATA_DIR = old
 
-    def test_market_past_pbr_equity(self):
-        """과거 PBR(2026-12-18): 연말 코스피 상장 목록 × 기업재무정보 총자본(연결 우선) 합계, 하루 1개 연도, FnGuide 검산(±5%) 통과 때만 월별 PBR"""
+    def test_market_past_pbr_dart(self):
+        """과거 PBR(2026-12-18 2차): 연말 코스피 목록(공공데이터포털) × DART 지배기업 소유주지분(연결, 없으면 별도), 3년치 한 번에,
+        하루 한도, 상장폐지(고유번호 없음)는 못 찾은 곳, FnGuide 지배 순자산 ±3% 검산 통과·찾은 비율 95% 이상일 때만 월별 PBR"""
         import datetime as dt, json as _j, urllib.parse as up
         from unittest import mock
         from analyzer import market
+        from analyzer.collectors import dart
         old = config.DATA_DIR
         config.DATA_DIR = tempfile.mkdtemp()
         try:
-            A, B, C, D = "1101110000001", "1101110000002", "1101110000003", "1101110000004"
-            listed = {"20251230": [("KOSPI", A), ("KOSPI", A), ("KOSPI", B), ("KOSPI", C), ("KOSDAQ", D)],
-                      "20241230": [("KOSPI", A), ("KOSPI", B)], "20231229": [("KOSPI", A)]}
-            fin = {"2025": [(A, "연결요약재무제표", 900e12), (A, "별도요약재무제표", 500e12), (B, "별도요약재무제표", 100e12), (D, "연결요약재무제표", 7e12)],
-                   "2024": [(A, "연결요약재무제표", 800e12), (B, "별도요약재무제표", 100e12)], "2023": [(A, "연결요약재무제표", 700e12)]}
-            calls = []
+            firms = {f"11011100000{i:02d}": f"{i:06d}" for i in range(1, 21)}         # 20개 법인(코드 000001~000020)
+            def listed_rows(day):
+                y = day[:4]
+                if y < "2013" or day[4:] not in ("1230", "1229", "1228"):
+                    return []
+                if dt.date(int(y), 12, int(day[6:])).weekday() >= 5:
+                    return []
+                rows = [{"mrktCtg": "KOSPI", "crno": c, "srtnCd": "A" + code, "corpNm": "회사" + code} for c, code in firms.items()]
+                rows.append({"mrktCtg": "KOSPI", "crno": "1101110000001", "srtnCd": "A000005", "corpNm": "회사000001우"})   # 우선주(같은 법인)
+                rows.append({"mrktCtg": "KOSDAQ", "crno": "9999999999999", "srtnCd": "A999990", "corpNm": "코스닥"})
+                return rows
             class R:
                 def __init__(s, b): s.b = b
                 def read(s): return s.b
                 def __enter__(s): return s
                 def __exit__(s, *a): return False
-            def fake(req, timeout=0):
-                u = up.urlparse(req.full_url); q = dict(up.parse_qsl(u.query)); calls.append(u.path.split("/")[-1])
-                if "getItemInfo" in u.path:
-                    items = [{"basDt": q["basDt"], "mrktCtg": m, "crno": c, "corpNm": c} for m, c in listed.get(q["basDt"], [])]
-                    total = len(items)
+            def fake_open(req, timeout=0):
+                q = dict(up.parse_qsl(up.urlparse(req.full_url).query))
+                items = listed_rows(q["basDt"])
+                return R(_j.dumps({"response": {"header": {"resultCode": "00"}, "body": {"totalCount": len(items), "items": {"item": items} if items else ""}}}).encode())
+            corp = {code: {"corp_code": "C" + code} for code in firms.values() if code != "000020"}   # 000020은 상장폐지(고유번호 없음)
+            calls = []
+            def fake_dart(cc, w, fs):
+                calls.append((cc, w, fs))
+                n = int(cc[1:])
+                if fs == "CFS" and n % 2:          # 홀수: 연결(지배기업 소유주지분), 짝수: 연결 없음 → 별도
+                    lst = [{"bsns_year": str(w), "reprt_code": "11011", "rcept_no": "1", "sj_div": "BS", "account_id": "ifrs-full_EquityAttributableToOwnersOfParent",
+                            "account_nm": "지배기업 소유주지분", "thstrm_amount": str(100 * n), "frmtrm_amount": str(90 * n), "bfefrmtrm_amount": str(80 * n)}]
+                elif fs == "OFS" and not n % 2:
+                    lst = [{"bsns_year": str(w), "reprt_code": "11011", "rcept_no": "1", "sj_div": "BS", "account_id": "ifrs-full_Equity",
+                            "account_nm": "자본총계", "thstrm_amount": str(100 * n), "frmtrm_amount": str(90 * n), "bfefrmtrm_amount": str(80 * n)}]
                 else:
-                    allr = [{"crno": c, "fnclDcdNm": k, "enpTcptAmt": str(v), "basDt": q["bizYear"] + "1231"} for c, k, v in fin.get(q["bizYear"], [])]
-                    total = len(allr) and 15000                              # 2쪽짜리로 보이게
-                    items = allr if q["pageNo"] == "1" else []
-                body = {"response": {"header": {"resultCode": "00"}, "body": {"totalCount": total, "items": {"item": items} if items else ""}}}
-                return R(_j.dumps(body).encode())
-            d = {"ecos": {"cap": {"202312": 0.7e12 * 0.9 / 1000 * 1000, "202412": 900e12 * 1.0 / 1000, "202512": 1000e12 * 1.3 / 1000,
-                                  "202601": 1000e12 * 1.4 / 1000, "202511": 900e12 * 1.2 / 1000}},
-                 "fg_years": {"2024": {"pbr": 1.02}, "2025": {"pbr": 1.28}}}
+                    lst = []
+                return {"status": "000" if lst else "013", "list": lst}
+            tot = lambda k: sum(k * int(c) for c in firms.values() if c != "000020")          # 1~19
+            # FnGuide 지배 순자산(억원) — 2025: 100×Σ, 2024: 90×Σ (같게), 2023: 80×Σ
+            fg = {"2025": {"equity": tot(100) / 1e8}, "2024": {"equity": tot(90) / 1e8}, "2023": {"equity": tot(80) / 1e8}}
+            market.save({"fg_years": fg, "ecos": {"cap": {"202512": tot(100) * 1.5 / 1000, "202601": tot(100) * 1.6 / 1000, "202511": tot(90) * 1.2 / 1000}}})
             now = dt.datetime(2026, 12, 18, 15, 0)
-            with mock.patch.object(market.urllib.request, "urlopen", fake):
-                m1 = market.eq_step(d, "k", now)
-                self.assertIn("2025년 받음: 코스피 3곳 중 2곳", m1)               # 우선주 중복은 한 법인, C는 재무 없음, D는 코스닥
-                self.assertEqual(d["eq"]["years"]["2025"]["equity"], 1000e12)  # A 연결 900조 + B 별도 100조
-                self.assertEqual(calls.count("getSummFinaStat_V2"), 2)        # 15,000건 → 2쪽
-                market.eq_step(d, "k", now); market.eq_step(d, "k", now)
-                self.assertEqual(d["eq"]["years"]["2023"]["listed_day"], "20231229")   # 12-30은 토요일
-                self.assertIn("여기까지", market.eq_step(d, "k", now))          # 2022 없음
-                self.assertEqual(d["eq"]["earliest"], 2022)
-                self.assertEqual(market.eq_step(d, "k", now), "할 일 없음")
-            chk = market.eq_check(d)
-            self.assertTrue(chk["ok"], chk)
-            # 하루 몫(eq_run): 검산 전 3개 → 통과 뒤 4개, 어긋나면 받지 않음
-            d2 = {"ecos": d["ecos"], "fg_years": {"2024": {"pbr": 1.02}, "2025": {"pbr": 1.28}}}
-            with mock.patch.object(market.urllib.request, "urlopen", fake), mock.patch.object(market, "EQ_GAP", 0):
-                r1 = market.eq_run(d2, "k", now)
-                self.assertEqual(sorted(d2["eq"]["years"]), ["2023", "2024", "2025"], r1)
-                r2 = market.eq_run(d2, "k", now)
-                self.assertIn("여기까지", r2); self.assertEqual(market.eq_run(d2, "k", now), "할 일 없음")
-                d3 = {"ecos": d["ecos"], "fg_years": {"2025": {"pbr": 2.0}}}
-                market.eq_run(d3, "k", now)
-                self.assertEqual(sorted(d3["eq"]["years"]), ["2023", "2024", "2025"])     # 첫날 3개는 받고
-                n = len(calls)
-                self.assertIn("더 받지 않음", market.eq_run(d3, "k", now)); self.assertEqual(len(calls), n)   # 어긋나면 호출 없음
-            ser = market.eq_pbr_series(d)
-            self.assertAlmostEqual(ser["202512"], 1.3); self.assertAlmostEqual(ser["202601"], 1.4)
-            self.assertAlmostEqual(ser["202511"], 900e12 * 1.2 / 900e12)          # 1~11월은 전년 말 자본
-            d["fg_years"]["2025"]["pbr"] = 1.5                                    # FnGuide와 13% 차이 → 쓰지 않음
-            self.assertFalse(market.eq_check(d)["ok"]); self.assertEqual(market.eq_pbr_series(d), {})
+            with mock.patch.object(market.urllib.request, "urlopen", fake_open), mock.patch.object(dart, "corp_list", lambda *a, **k: corp):
+                msg = market.eq_work(now, "k", call=fake_dart, sleep=lambda s: None, budget=30)
+                self.assertIn("내일 이어서", msg)                                  # 하루 한도
+                self.assertLessEqual(len(calls), 31)                                 # 별도로 다시 부르는 1번까지
+                market.eq_work(now + dt.timedelta(days=1), "k", call=fake_dart, sleep=lambda s: None, budget=400)
+            E = market.eq_load()
+            ys = market.eq_years(E)
+            self.assertEqual(ys["2025"]["n_list"], 20); self.assertEqual(ys["2025"]["n_hit"], 19)       # 우선주는 한 법인, 코스닥 제외
+            self.assertEqual(ys["2025"]["equity"], tot(100)); self.assertEqual(ys["2023"]["equity"], tot(80))
+            self.assertEqual(ys["2025"]["n_sep"], 9)                                                      # 짝수 9곳 별도
+            self.assertEqual(ys["2025"]["missing"], ["회사000020"])
+            self.assertIn("2013", ys)                                                                     # 마지막 창(2015 → 2013)
+            n15 = [c for c in calls if c[1] == 2015]
+            self.assertTrue(n15)
+            ok = market.eq_check_E(E, {k: v["equity"] for k, v in fg.items()})
+            self.assertTrue(ok["ok"], ok)
+            ser = market.eq_pbr_series(market.load(), E)
+            self.assertAlmostEqual(ser["202512"], 1.5); self.assertAlmostEqual(ser["202601"], 1.6)
+            self.assertAlmostEqual(ser["202511"], round(tot(90) * 1.2 / tot(90), 3))
+            # 다 받은 뒤엔 호출 없음
+            n = len(calls)
+            with mock.patch.object(market.urllib.request, "urlopen", fake_open), mock.patch.object(dart, "corp_list", lambda *a, **k: corp):
+                market.eq_work(now + dt.timedelta(days=2), "k", call=fake_dart, sleep=lambda s: None)
+            self.assertEqual(len(calls), n)
+            # 검산 어긋나면(FnGuide 2025를 10% 크게) 월별 PBR을 쓰지 않고, 더 받지도 않음
+            fg2 = dict(fg); fg2["2025"] = {"equity": tot(100) * 1.1 / 1e8}
+            d = market.load(); d["fg_years"] = fg2; market.save(d)
+            self.assertFalse(market.eq_check_E(E)["ok"]); self.assertEqual(market.eq_pbr_series(market.load(), E), {})
+            with mock.patch.object(dart, "corp_list", lambda *a, **k: corp):
+                self.assertIn("더 받지 않음", market.eq_work(now + dt.timedelta(days=3), "k", call=fake_dart, sleep=lambda s: None))
+            self.assertEqual(len(calls), n)
         finally:
             config.DATA_DIR = old
 

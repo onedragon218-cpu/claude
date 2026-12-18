@@ -252,21 +252,9 @@ def refresh(conn=None, force=False, now=None):
             d["dg_note"], d["dg_err_at"] = res["datagokr"], now.isoformat(" ", "seconds")
             if conn is not None:
                 db.log_fetch(conn, "market_dg", "KOSPI", None, 0, 0, res["datagokr"])
-    eqd = d.get("eq") or {}
-    if gkey and (force or ((eqd.get("at") or "")[:10] != today and not recent("eq_try"))):
-        d["eq_try"] = now.isoformat(" ", "seconds")
-        try:
-            msg = eq_run(d, gkey, now)
-            d.setdefault("eq", {"years": {}})
-            d["eq"]["at"], d["eq"]["note"] = now.isoformat(" ", "seconds"), msg
-            res["eq"] = msg
-            if conn is not None and msg != "할 일 없음":
-                db.log_fetch(conn, "market_eq", "KOSPI", None, 1, 1)
-        except Exception as ex:      # noqa: BLE001
-            res["eq"] = f"실패: {type(ex).__name__}: {str(ex)[:160]}"
-            d.setdefault("eq", {"years": {}})["note"] = res["eq"]
-            if conn is not None:
-                db.log_fetch(conn, "market_eq", "KOSPI", None, 0, 0, res["eq"])
+    st = eq_start(now if force else None)     # 과거 PBR(배경 작업, 하루 몫이 끝났으면 바로 끝남)
+    if st:
+        res["eq"] = st
     if res:
         save(d)
     return res
@@ -434,22 +422,46 @@ def today_view(d, S, rs):
     return out
 
 
-# ---------------------------------------------------------------- 과거 PBR(2026-12-18): 코스피 상장사 자본 합계
-# 상장 목록: 금융위원회_KRX상장종목정보(getItemInfo_V3, 기준일자의 전체 상장 종목, mrktCtg=KOSPI, crno 법인등록번호)
-# 자본: 금융위원회_기업재무정보(getSummFinaStat_V2, 사업연도별 전체 회사, enpTcptAmt 총자본, 연결 우선·없으면 별도)
-# PBR(계산) = ECOS 월말 코스피 시가총액 ÷ 결산 자본 합계. 이미 받은 FnGuide 연말 PBR과 ±5%(EQ_TOL) 안일 때만 씀(검산은 추가 호출 없음).
-# 받기: 검산 전 하루 3개·검산 통과 뒤 하루 4개 연도(최근 → 과거), 검산 어긋나면 멈춤, 받은 연도는 다시 안 받음. 막히면 거래소 파일(예비).
+# ---------------------------------------------------------------- 과거 PBR(2026-12-18 2차): 코스피 상장사 지배주주 자본 합계
+# 1차(기업재무정보 요약) 진단: 금융회사(은행지주·보험·증권·카드)가 빠지고, 총자본에 소수주주 몫이 섞여 FnGuide와 어긋남 → DART로 바꿈.
+# 상장 목록: 공공데이터포털 KRX상장종목정보(그해 마지막 거래일, mrktCtg=KOSPI, 법인등록번호·단축코드)
+# 자본: DART 단일회사 전체 재무제표(사업보고서) '지배기업 소유주지분'(연결 없으면 별도 자본총계). 한 번 부르면 당기·전기·전전기 3개 연도.
+# PBR(계산) = ECOS 월말 코스피 시가총액(우선주 포함) ÷ 결산 지배주주 자본 합계(1~11월 전년 말, 12월 그해 말).
+# 검산: 이미 받은 FnGuide 연말 '지배 순자산'과 ±3% — 추가 호출 없음. 어긋나면 더 받지 않음.
+# 받기: 배경 작업, DART 하루 EQ_DART_PER_DAY번(1초 간격), 최근 3개 연도(검산)부터, 받은 값은 다시 안 받음. 진행은 market_eq.json.
 LISTED_URL = "https://apis.data.go.kr/1160100/GetKrxListedInfoService_V3/getItemInfo_V3"
-FINA_URL = "https://apis.data.go.kr/1160100/service/GetFinaStatInfoService_V2/getSummFinaStat_V2"
-EQ_TOL = 0.05
-EQ_FIRST = 2010             # 이보다 앞은 찾지 않음
-EQ_MAX_PAGES = 15           # 한 연도 재무 자료 최대 쪽수(쪽당 10,000줄)
-EQ_FIRST_RUN, EQ_PER_RUN = 3, 4   # 검산 전엔 하루 3개(검산할 최근 연도부터), 검산 통과 뒤엔 하루 4개(2026-12-18 사용자 결정)
-EQ_GAP = 1.0                # 연도 사이 쉬는 시간(초)
+EQ_TOL = 0.03
+EQ_FROM = 2013              # DART 재무 API는 2015 사업연도부터(전전기로 2013까지)
+EQ_DART_FROM = 2015
+EQ_DART_PER_DAY = 400       # DART 하루 한도(20,000)의 2%
+EQ_GAP_DART = 1.0
+EQ_COVER = 0.95             # 그해 코스피 법인 중 자본을 찾은 비율이 이보다 낮으면 그해는 쓰지 않음
+EQ_SAVE_EVERY = 25
+_EQ_RUN = {"on": False}
 
 
-def _kospi_crnos(key, y):
-    """y년 마지막 거래일의 코스피 상장 법인 → (기준일, {crno: 법인명}). 12-31은 휴장이라 30일부터 거꾸로"""
+def eq_path():
+    return os.path.join(config.DATA_DIR, "market_eq.json")
+
+
+def eq_load():
+    try:
+        with open(eq_path(), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {"lists": {}, "dart": {}, "tried": {}, "calls": {}}
+
+
+def eq_save(E):
+    os.makedirs(os.path.dirname(eq_path()), exist_ok=True)
+    tmp = eq_path() + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(E, f, ensure_ascii=False)
+    os.replace(tmp, eq_path())
+
+
+def _kospi_list(key, y):
+    """y년 마지막 거래일 코스피 상장 법인 → (기준일, {crno: {'code': 보통주 6자리, 'name'}}). 12-31은 휴장이라 30일부터 거꾸로"""
     for dd in range(30, 20, -1):
         day = f"{y}12{dd:02d}"
         if dt.date(y, 12, dd).weekday() >= 5:
@@ -459,112 +471,193 @@ def _kospi_crnos(key, y):
             out = {}
             for r in rows:
                 c = re.sub(r"\D", "", str(r.get("crno") or ""))
-                if str(r.get("mrktCtg") or "").upper() == "KOSPI" and len(c) == 13:
-                    out[c] = str(r.get("corpNm") or r.get("itmsNm") or "")
+                code = str(r.get("srtnCd") or "").strip().lstrip("A")
+                if str(r.get("mrktCtg") or "").upper() != "KOSPI" or len(c) != 13 or len(code) != 6:
+                    continue
+                old = out.get(c)
+                if old is None or (code.endswith("0") and not old["code"].endswith("0")):    # 보통주 코드(끝자리 0) 우선
+                    out[c] = {"code": code, "name": str(r.get("corpNm") or r.get("itmsNm") or "")}
             return day, out
     return None, {}
 
 
-def _equity_by_crno(key, y):
-    """y 사업연도 요약재무제표 → ({crno: (자본, 연결/별도)}, 전체 건수, 받은 쪽수)"""
-    best, total, page = {}, 0, 0
-    while page < EQ_MAX_PAGES:
-        page += 1
-        rows, total = _dg_get(key, FINA_URL, {"numOfRows": 10000, "pageNo": page, "bizYear": y})
-        for r in rows:
-            c = re.sub(r"\D", "", str(r.get("crno") or ""))
-            v = _num(r.get("enpTcptAmt"))
-            if len(c) != 13 or v is None:
-                continue
-            cons = "연결" in str(r.get("fnclDcdNm") or "") or str(r.get("fnclDcd") or "").startswith("11")
-            rank = (1 if cons else 0, str(r.get("basDt") or ""))
-            if c not in best or rank > best[c][2]:
-                best[c] = (v, "연결" if cons else "별도", rank)
-        if not rows or page * 10000 >= total:
+def _windows(last):
+    """DART 부를 사업연도(한 번에 W, W-1, W-2): last, last-3, … 그리고 EQ_FROM을 덮는 마지막 창"""
+    ws, w = [], last
+    while w - 2 >= EQ_FROM and w >= EQ_DART_FROM:
+        ws.append(w)
+        w -= 3
+    if ws and ws[-1] - 2 > EQ_FROM and EQ_FROM + 2 >= EQ_DART_FROM:
+        ws.append(EQ_FROM + 2)
+    return ws
+
+
+def _eq_last(now):
+    return now.year - 1 if now.month >= 5 else now.year - 2      # 사업보고서(3월 말) 반영 뒤
+
+
+def _dart_equity(corp, w, call):
+    """DART 사업보고서 W → ({연도: (지배주주 자본, 기준)}, 부른 횟수). 연결에 지배기업 소유주지분이 없으면 별도 자본총계"""
+    from .collectors import dart
+    n, out = 0, {}
+    for fs in ("CFS", "OFS"):
+        d = call(corp, w, fs)
+        n += 1
+        vals = dart.parse_statement(d, fs)["values"]
+        got = {}
+        for y, _, k, v, _c in vals:
+            if fs == "CFS" and k == "acc_eq_owner":
+                got[y] = (v, "연결 지배")
+            elif fs == "OFS" and k == "acc_eq":
+                got[y] = (v, "별도")
+        if got:
+            out = got
             break
-    return {c: (v, k) for c, (v, k, _) in best.items()}, total, page
+    return out, n
 
 
-def eq_step(d, key, now):
-    """1개 연도: 아직 없는 가장 최근 연도부터. 반환: 결과 문구"""
-    eq = d.setdefault("eq", {"years": {}})
-    ys = eq["years"]
-    last_closed = now.year - 1 if now.month >= 5 else now.year - 2      # 사업보고서(3월 말) 반영 뒤
-    stop = eq.get("earliest")                                          # 더 과거는 자료 없음으로 확인된 해
-    todo = [y for y in range(last_closed, EQ_FIRST - 1, -1) if str(y) not in ys and (stop is None or y > stop)]
-    if not todo:
-        return "할 일 없음"
-    y = todo[0]
-    day, crnos = _kospi_crnos(key, y)
-    if not crnos:
-        eq["earliest"] = y
-        return f"{y}년 말 코스피 상장 목록 없음 — 여기까지(그 앞은 찾지 않음)"
-    eqs, total, pages = _equity_by_crno(key, y)
-    hit = {c: eqs[c] for c in crnos if c in eqs}
-    if not hit:
-        eq["earliest"] = y
-        return f"{y} 사업연도 재무 자료 없음(전체 {total}건) — 여기까지"
-    ys[str(y)] = {"equity": sum(v for v, _ in hit.values()), "n_kospi": len(crnos), "n_hit": len(hit),
-                  "n_cons": sum(1 for _, k in hit.values() if k == "연결"), "listed_day": day, "fin_total": total,
-                  "pages": pages, "at": now.isoformat(" ", "seconds"),
-                  "missing": sorted(crnos[c] for c in crnos if c not in eqs)[:30]}
-    return f"{y}년 받음: 코스피 {len(crnos)}곳 중 {len(hit)}곳 자본 합계 {ys[str(y)]['equity'] / 1e12:,.1f}조"
-
-
-def eq_run(d, key, now):
-    """하루 몫: 검산 어긋나면 더 받지 않음, 검산 전이면 3개, 통과면 4개. 반환: 결과 문구"""
+def eq_work(now, key, call=None, sleep=None, budget=EQ_DART_PER_DAY):
+    """하루 몫 배경 작업. 반환: 결과 문구. call(corp, year, fs) = DART 단일회사 전체 재무제표 JSON"""
     import time
-    ok = eq_check(d)["ok"]
-    if ok is False:
-        return "검산 어긋남 — 과거 연도를 더 받지 않음(자료 상태의 검산 수치 참고)"
-    msgs = []
-    for i in range(EQ_FIRST_RUN if ok is None else EQ_PER_RUN):
-        if i:
-            time.sleep(EQ_GAP)
-        m = eq_step(d, key, now)
-        if m == "할 일 없음":
-            break
-        msgs.append(m)
-        if "여기까지" in m:
-            break
-    if not msgs:
-        return "할 일 없음"
-    if eq_check(d)["ok"] is False:
-        msgs.append("검산 어긋남 — 다음부터 더 받지 않음")
-    return " / ".join(msgs)
+    from .collectors import dart
+    call = call or (lambda corp, y, fs: dart.fetch_statement(corp, y, "11011", fs))
+    sleep = time.sleep if sleep is None else sleep
+    E = eq_load()
+    for k in ("lists", "dart", "tried", "calls"):
+        E.setdefault(k, {})
+    today = now.date().isoformat()
+    used = E["calls"].get(today, 0)
+    chk = eq_check_E(E)
+    if chk["ok"] is False:
+        E["note"] = "검산 어긋남 — 더 받지 않음"
+        eq_save(E)
+        return E["note"]
+    last = _eq_last(now)
+    corp_map = dart.corp_list()
+    done_calls, msgs = 0, []
+    for w in _windows(last):
+        years = [y for y in (w, w - 1, w - 2) if y >= EQ_FROM]
+        for y in years:                                      # 이 창의 상장 목록(공공데이터포털, 연도당 1~3번)
+            if str(y) not in E["lists"]:
+                day, lst = _kospi_list(key, y)
+                E["lists"][str(y)] = {"day": day, "firms": lst}
+                eq_save(E)
+        todo, direct = [], []
+        for y in years:
+            for crno, f in (E["lists"][str(y)].get("firms") or {}).items():
+                code = f["code"]
+                if str(y) in (E["dart"].get(code) or {}):
+                    continue
+                tried = E["tried"].get(code) or []
+                if w not in tried:
+                    todo.append((code, w))
+                elif y not in tried and y >= EQ_DART_FROM:
+                    direct.append((code, y))              # 3년치 응답에 그해가 없으면 그해 보고서로 한 번 더
+        tasks = list(dict.fromkeys(todo + direct))
+        for code, wy in tasks:
+            if used >= budget:
+                E["note"] = f"오늘 DART {used}번 다 씀 — 내일 이어서(창 {w}: 남은 {len(tasks)}건)"
+                eq_save(E)
+                return E["note"]
+            cc = (corp_map.get(code) or {}).get("corp_code")
+            E["tried"].setdefault(code, []).append(wy)
+            if not cc:
+                continue                                   # 상장폐지 등으로 DART 고유번호를 못 찾음 → 못 찾은 곳으로 남음
+            try:
+                got, n = _dart_equity(cc, wy, call)
+            except dart.DartUnavailable as ex:
+                E["tried"][code].remove(wy)
+                E["note"] = f"DART 멈춤: {str(ex)[:120]} — 다음에 이어서"
+                eq_save(E)
+                return E["note"]
+            used += n
+            done_calls += n
+            E["calls"][today] = used
+            for y, (v, basis) in got.items():
+                E["dart"].setdefault(code, {})[str(y)] = [v, basis]
+            if done_calls % EQ_SAVE_EVERY < n:
+                eq_save(E)
+            sleep(EQ_GAP_DART)
+        eq_save(E)
+        chk = eq_check_E(E)
+        if chk["ok"] is False:
+            E["note"] = "검산 어긋남 — 더 받지 않음"
+            eq_save(E)
+            return E["note"]
+        msgs.append(f"창 {w}({w - 2}~{w}) 끝")
+    E["note"] = (" · ".join(msgs) + " — 모두 받음") if msgs else "할 일 없음"
+    E["done_at"] = now.isoformat(" ", "seconds")
+    eq_save(E)
+    return E["note"]
 
 
-def eq_check(d):
-    """계산 연말 PBR(ECOS 12월 시가총액 ÷ 자본 합계)과 FnGuide 연말 PBR 비교 → {'ok', 'text', 'rows'}. 추가 호출 없음"""
-    ys = (d.get("eq") or {}).get("years") or {}
-    cap = ((d.get("ecos") or {}).get("cap") or {})
-    fy = {k: v.get("pbr") for k, v in (d.get("fg_years") or {}).items()}
-    rows = []
-    for y, v in sorted(ys.items()):
-        c = cap.get(f"{y}12")
-        if c and v.get("equity"):
-            calc = c * 1000 / v["equity"]
-            rows.append((y, round(calc, 3), fy.get(y)))
-    both = [(y, c, f) for y, c, f in rows if f]
+def eq_start(now=None):
+    """배경에서 eq_work 하루 몫(이미 도는 중이면 그대로). 화면·새로 받기 요청을 막지 않음"""
+    import threading
+    from .collectors import dart
+    key = datagokr_key()
+    if not key or not dart.has_key():
+        return None
+    if _EQ_RUN["on"]:
+        return "과거 PBR: 배경에서 받는 중"
+    _EQ_RUN["on"] = True
+
+    def run():
+        try:
+            eq_work(now or dt.datetime.now(), key)
+        except Exception as ex:      # noqa: BLE001
+            E = eq_load()
+            E["note"] = f"실패: {type(ex).__name__}: {str(ex)[:160]}"
+            eq_save(E)
+        finally:
+            _EQ_RUN["on"] = False
+    threading.Thread(target=run, name="market-eq", daemon=True).start()
+    return "과거 PBR: 배경에서 시작"
+
+
+def eq_years(E):
+    """연도별 합계 → {연도: {'equity', 'n_list', 'n_hit', 'cover', 'missing', 'n_sep'}}"""
+    out = {}
+    for y, L in (E.get("lists") or {}).items():
+        firms = L.get("firms") or {}
+        if not firms:
+            continue
+        tot, hit, sep, miss = 0.0, 0, 0, []
+        for crno, f in firms.items():
+            v = (E.get("dart") or {}).get(f["code"], {}).get(y)
+            if v:
+                tot += v[0]
+                hit += 1
+                sep += v[1] == "별도"
+            else:
+                miss.append(f["name"])
+        out[y] = {"equity": tot, "n_list": len(firms), "n_hit": hit, "cover": hit / len(firms), "n_sep": sep,
+                  "missing": sorted(miss)[:30], "n_miss": len(miss)}
+    return out
+
+
+def eq_check_E(E, fg=None):
+    """자본 합계(찾은 비율 EQ_COVER 이상인 해)와 FnGuide 연말 지배 순자산(억원) 비교 → {'ok', 'text'}. 추가 호출 없음"""
+    if fg is None:
+        fg = {k: v.get("equity") for k, v in (load().get("fg_years") or {}).items()}
+    ys = eq_years(E)
+    both = [(y, v) for y, v in sorted(ys.items()) if fg.get(y) and v["cover"] >= EQ_COVER]
     if not both:
-        return {"ok": None, "text": "검산 전(FnGuide 연말 PBR과 겹치는 연도를 아직 못 받음)", "rows": rows}
-    bad = [(y, c, f) for y, c, f in both if abs(c / f - 1) > EQ_TOL]
-    txt = " · ".join(f"{y} {c:.2f} vs {f:.2f}({(c / f - 1) * 100:+.1f}%)" for y, c, f in both)
-    fge = {k: v.get("equity") for k, v in (d.get("fg_years") or {}).items()}
-    eqt = " · ".join(f"{y} {ys[y]['equity'] / 1e12:,.0f}조 vs {fge[y] / 1e4:,.0f}조({(ys[y]['equity'] / (fge[y] * 1e8) - 1) * 100:+.1f}%)"
-                     for y in sorted(ys) if fge.get(y) and ys[y].get("equity"))
-    if eqt:
-        txt += f" / 자본 합계 vs FnGuide 지배 순자산: {eqt}"
-    if bad:
-        return {"ok": False, "text": f"검산 어긋남(±{EQ_TOL * 100:.0f}% 밖, 쓰지 않음): {txt}", "rows": rows}
-    return {"ok": True, "text": f"검산 맞음(FnGuide 연말 PBR과 ±{EQ_TOL * 100:.0f}% 안): {txt}", "rows": rows}
+        return {"ok": None, "text": "검산 전(FnGuide와 겹치는 연도의 자본을 아직 다 못 받음)"}
+    rows = [(y, v["equity"] / (fg[y] * 1e8) - 1, v) for y, v in both]
+    txt = " · ".join(f"{y} {v['equity'] / 1e12:,.0f}조 vs {fg[y] / 1e4:,.0f}조({r * 100:+.1f}%)" for y, r, v in rows)
+    if any(abs(r) > EQ_TOL for y, r, v in rows):
+        return {"ok": False, "text": f"검산 어긋남(지배주주 자본 합계 vs FnGuide 지배 순자산 ±{EQ_TOL * 100:.0f}% 밖, 쓰지 않음): {txt}"}
+    return {"ok": True, "text": f"검산 맞음(지배주주 자본 합계 vs FnGuide ±{EQ_TOL * 100:.0f}% 안): {txt}"}
 
 
-def eq_pbr_series(d):
-    """검산 통과 때만 월별 PBR(계산) {YYYYMM: 값}. 1~11월은 전년 말 자본, 12월은 그해 말 자본(연말 PBR 정의)"""
-    if eq_check(d)["ok"] is not True:
+def eq_pbr_series(d, E=None):
+    """검산 통과 때만 월별 PBR(계산) {YYYYMM: 값}. 찾은 비율 EQ_COVER 미만인 해의 자본은 쓰지 않음"""
+    E = eq_load() if E is None else E
+    fg = {k: v.get("equity") for k, v in (d.get("fg_years") or {}).items()}
+    if eq_check_E(E, fg)["ok"] is not True:
         return {}
-    ys = {int(y): v["equity"] for y, v in ((d.get("eq") or {}).get("years") or {}).items() if v.get("equity")}
+    ys = {int(y): v["equity"] for y, v in eq_years(E).items() if v["cover"] >= EQ_COVER and v["equity"] > 0}
     cap = ((d.get("ecos") or {}).get("cap") or {})
     out = {}
     for m, c in cap.items():
@@ -576,23 +669,28 @@ def eq_pbr_series(d):
 
 
 def _eq_status(d):
-    eq = d.get("eq") or {}
-    ys = eq.get("years") or {}
-    if not ys and not eq.get("note"):
+    E = eq_load()
+    if not E.get("lists") and not E.get("note"):
         return None
-    return {"years": sorted(ys), "note": eq.get("note"), "at": eq.get("at"), "earliest": eq.get("earliest"),
-            "check": eq_check(d)["text"] if ys else None,
-            "cover": {y: f"{v['n_hit']}/{v['n_kospi']}" for y, v in ys.items()},
-            "missing": {y: v.get("missing") or [] for y, v in ys.items()}}
+    fg = {k: v.get("equity") for k, v in (d.get("fg_years") or {}).items()}
+    ys = eq_years(E)
+    today = dt.date.today().isoformat()
+    return {"years": sorted(y for y, v in ys.items() if v["cover"] >= EQ_COVER), "note": E.get("note"),
+            "running": _EQ_RUN["on"], "calls_today": (E.get("calls") or {}).get(today, 0), "per_day": EQ_DART_PER_DAY,
+            "check": eq_check_E(E, fg)["text"],
+            "cover": {y: f"{v['n_hit']}/{v['n_list']}" for y, v in ys.items()},
+            "missing": {y: v["missing"] for y, v in ys.items()}}
 
 
 def _pbr_why(d):
+    from .collectors import dart
     st = _eq_status(d)
-    if not datagokr_key():
-        return "공공데이터포털 키를 넣으면 과거 PBR을 하루 몇 개 연도씩 계산(또는 거래소 파일 가져오기)"
+    if not datagokr_key() or not dart.has_key():
+        return "공공데이터포털·DART 키가 있으면 과거 PBR을 배경에서 계산(또는 거래소 파일 가져오기)"
     if not st:
-        return "과거 PBR 채우기 시작 전(검산 전 하루 3개, 통과 뒤 4개, 공공데이터포털)"
-    return f"과거 PBR 채우는 중: {', '.join(st['years']) or '아직 없음'} 받음 · {st.get('check') or ''} · 최근: {st.get('note') or ''}"
+        return "과거 PBR 채우기 시작 전(배경 작업, DART 하루 400번까지)"
+    return (f"과거 PBR 채우는 중: {', '.join(st['years']) or '아직 없음'} 완료 · 오늘 DART {st['calls_today']}/{st['per_day']}번"
+            f" · {st.get('check') or ''} · 최근: {st.get('note') or ''}")
 
 
 def _dg_status(d):

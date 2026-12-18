@@ -5,3 +5,5 @@ data/cache/
 data/analyzer.db-wal
 data/analyzer.db-shm
 data/market.json
+data/market_eq.json
+data/market_eq.json.tmp
