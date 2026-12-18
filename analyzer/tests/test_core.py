@@ -1587,6 +1587,7 @@ class T(unittest.TestCase):
             self.assertEqual(html.count(f'class="lc-btn" data-lc="{k}"'), 1, k)
             self.assertEqual(html.count(f"lcSet('{k}',"), 1, k)
         self.assertNotIn('data-lc="I"', html)
+        self.assertNotIn("조건:", html[html.index("function lcText"):html.index("async function lcCopy")])   # 어디서·종목만(12-19 요청)
         self.assertIn("`${x.name}(${x.code})`", html)
 
     def test_market_past_pbr_dart(self):
