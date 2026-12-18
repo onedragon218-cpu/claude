@@ -1580,6 +1580,15 @@ class T(unittest.TestCase):
         finally:
             config.DATA_DIR = old
 
+    def test_dashboard_list_copy_buttons(self):
+        """목록 복사(2026-12-18): J·K·업종별·M·P·Q·U에 버튼과 그 목록을 채우는 lcSet 호출이 짝지어 있음, I는 넣지 않음"""
+        html = open(os.path.join(os.path.dirname(config.__file__), "templates", "dashboard.html"), encoding="utf-8").read()
+        for k in ("J", "K", "Kind", "M", "P", "Q", "U"):
+            self.assertEqual(html.count(f'class="lc-btn" data-lc="{k}"'), 1, k)
+            self.assertEqual(html.count(f"lcSet('{k}',"), 1, k)
+        self.assertNotIn('data-lc="I"', html)
+        self.assertIn("`${x.name}(${x.code})`", html)
+
     def test_market_past_pbr_dart(self):
         """과거 PBR(2026-12-18 2차): 연말 코스피 목록(공공데이터포털) × DART 지배기업 소유주지분(연결, 없으면 별도), 3년치 한 번에,
         하루 한도, 상장폐지(고유번호 없음)는 못 찾은 곳, FnGuide 지배 순자산 ±3% 검산 통과·찾은 비율 95% 이상일 때만 월별 PBR"""
