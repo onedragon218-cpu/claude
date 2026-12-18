@@ -256,7 +256,8 @@ def refresh(conn=None, force=False, now=None):
     if gkey and (force or ((eqd.get("at") or "")[:10] != today and not recent("eq_try"))):
         d["eq_try"] = now.isoformat(" ", "seconds")
         try:
-            msg = eq_step(d, gkey, now)
+            msg = eq_run(d, gkey, now)
+            d.setdefault("eq", {"years": {}})
             d["eq"]["at"], d["eq"]["note"] = now.isoformat(" ", "seconds"), msg
             res["eq"] = msg
             if conn is not None and msg != "할 일 없음":
@@ -437,12 +438,14 @@ def today_view(d, S, rs):
 # 상장 목록: 금융위원회_KRX상장종목정보(getItemInfo_V3, 기준일자의 전체 상장 종목, mrktCtg=KOSPI, crno 법인등록번호)
 # 자본: 금융위원회_기업재무정보(getSummFinaStat_V2, 사업연도별 전체 회사, enpTcptAmt 총자본, 연결 우선·없으면 별도)
 # PBR(계산) = ECOS 월말 코스피 시가총액 ÷ 결산 자본 합계. 이미 받은 FnGuide 연말 PBR과 ±5%(EQ_TOL) 안일 때만 씀(검산은 추가 호출 없음).
-# 받기: 하루 1개 연도(최근 → 과거), 받은 연도는 다시 안 받음. 막히면 거래소 파일(예비).
+# 받기: 검산 전 하루 3개·검산 통과 뒤 하루 4개 연도(최근 → 과거), 검산 어긋나면 멈춤, 받은 연도는 다시 안 받음. 막히면 거래소 파일(예비).
 LISTED_URL = "https://apis.data.go.kr/1160100/GetKrxListedInfoService_V3/getItemInfo_V3"
 FINA_URL = "https://apis.data.go.kr/1160100/service/GetFinaStatInfoService_V2/getSummFinaStat_V2"
 EQ_TOL = 0.05
 EQ_FIRST = 2010             # 이보다 앞은 찾지 않음
 EQ_MAX_PAGES = 15           # 한 연도 재무 자료 최대 쪽수(쪽당 10,000줄)
+EQ_FIRST_RUN, EQ_PER_RUN = 3, 4   # 검산 전엔 하루 3개(검산할 최근 연도부터), 검산 통과 뒤엔 하루 4개(2026-12-18 사용자 결정)
+EQ_GAP = 1.0                # 연도 사이 쉬는 시간(초)
 
 
 def _kospi_crnos(key, y):
@@ -483,7 +486,7 @@ def _equity_by_crno(key, y):
 
 
 def eq_step(d, key, now):
-    """하루 1개 연도: 아직 없는 가장 최근 연도부터. 반환: 결과 문구"""
+    """1개 연도: 아직 없는 가장 최근 연도부터. 반환: 결과 문구"""
     eq = d.setdefault("eq", {"years": {}})
     ys = eq["years"]
     last_closed = now.year - 1 if now.month >= 5 else now.year - 2      # 사업보고서(3월 말) 반영 뒤
@@ -506,6 +509,29 @@ def eq_step(d, key, now):
                   "pages": pages, "at": now.isoformat(" ", "seconds"),
                   "missing": sorted(crnos[c] for c in crnos if c not in eqs)[:30]}
     return f"{y}년 받음: 코스피 {len(crnos)}곳 중 {len(hit)}곳 자본 합계 {ys[str(y)]['equity'] / 1e12:,.1f}조"
+
+
+def eq_run(d, key, now):
+    """하루 몫: 검산 어긋나면 더 받지 않음, 검산 전이면 3개, 통과면 4개. 반환: 결과 문구"""
+    import time
+    ok = eq_check(d)["ok"]
+    if ok is False:
+        return "검산 어긋남 — 과거 연도를 더 받지 않음(자료 상태의 검산 수치 참고)"
+    msgs = []
+    for i in range(EQ_FIRST_RUN if ok is None else EQ_PER_RUN):
+        if i:
+            time.sleep(EQ_GAP)
+        m = eq_step(d, key, now)
+        if m == "할 일 없음":
+            break
+        msgs.append(m)
+        if "여기까지" in m:
+            break
+    if not msgs:
+        return "할 일 없음"
+    if eq_check(d)["ok"] is False:
+        msgs.append("검산 어긋남 — 다음부터 더 받지 않음")
+    return " / ".join(msgs)
 
 
 def eq_check(d):
@@ -557,9 +583,9 @@ def _eq_status(d):
 def _pbr_why(d):
     st = _eq_status(d)
     if not datagokr_key():
-        return "공공데이터포털 키를 넣으면 과거 PBR을 하루 1개 연도씩 계산(또는 거래소 파일 가져오기)"
+        return "공공데이터포털 키를 넣으면 과거 PBR을 하루 몇 개 연도씩 계산(또는 거래소 파일 가져오기)"
     if not st:
-        return "과거 PBR 채우기 시작 전(하루 1개 연도씩, 공공데이터포털)"
+        return "과거 PBR 채우기 시작 전(검산 전 하루 3개, 통과 뒤 4개, 공공데이터포털)"
     return f"과거 PBR 채우는 중: {', '.join(st['years']) or '아직 없음'} 받음 · {st.get('check') or ''} · 최근: {st.get('note') or ''}"
 
 

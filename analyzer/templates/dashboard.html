@@ -2956,7 +2956,7 @@ function renderMarket(M){
   const DG = M.datagokr||{};
   const dgSeg = ` · 공공데이터포털 <span style="color:${DG.error?'var(--bad)':DG.at?'var(--good)':'var(--text-secondary)'}">${esc(DG.error?DG.error.replace(/^실패: DgError: /,'실패: ')+(DG.error_at?` (${String(DG.error_at).slice(5,16)} 시도)`:''):(DG.at?'받음 '+String(DG.at).slice(5,16)+(DG.last_day?` · 최근 ${DG.last_day}`:''):(DG.note||'–')))}</span>` +
     (DG.check?` <span class="muted" style="font-size:11.5px">(${esc(DG.check)})</span>`:'') +
-    (M.eq?`<br>과거 PBR 채우기(하루 1개 연도): ${(M.eq.years||[]).length?esc(M.eq.years.join('·'))+' 받음':'시작 전'}${M.eq.earliest?` · ${M.eq.earliest}년 이전 자료 없음`:''}` +
+    (M.eq?`<br>과거 PBR 채우기(검산 전 하루 3개·통과 뒤 4개 연도): ${(M.eq.years||[]).length?esc(M.eq.years.join('·'))+' 받음':'시작 전'}${M.eq.earliest?` · ${M.eq.earliest}년 이전 자료 없음`:''}` +
       ` <span class="muted" style="font-size:11.5px">· 최근: ${esc(M.eq.note||'–')}${M.eq.check?' · '+esc(M.eq.check):''}</span>`:'');
   const stLine = stLine0.replace(/<\/div>$/, dgSeg + '</div>');
   const pbrBlock = `<div style="margin-top:8px"><b>PBR</b> — 연말(FnGuide, 보통주 시가총액 ÷ 지배 순자산): ${(P.years||[]).map(([y,v])=>`${y} ${f2(v)}`).join(' · ')||'<span class="muted">미수집</span>'}` +

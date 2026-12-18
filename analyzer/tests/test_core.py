@@ -1626,6 +1626,18 @@ class T(unittest.TestCase):
                 self.assertEqual(market.eq_step(d, "k", now), "할 일 없음")
             chk = market.eq_check(d)
             self.assertTrue(chk["ok"], chk)
+            # 하루 몫(eq_run): 검산 전 3개 → 통과 뒤 4개, 어긋나면 받지 않음
+            d2 = {"ecos": d["ecos"], "fg_years": {"2024": {"pbr": 1.02}, "2025": {"pbr": 1.28}}}
+            with mock.patch.object(market.urllib.request, "urlopen", fake), mock.patch.object(market, "EQ_GAP", 0):
+                r1 = market.eq_run(d2, "k", now)
+                self.assertEqual(sorted(d2["eq"]["years"]), ["2023", "2024", "2025"], r1)
+                r2 = market.eq_run(d2, "k", now)
+                self.assertIn("여기까지", r2); self.assertEqual(market.eq_run(d2, "k", now), "할 일 없음")
+                d3 = {"ecos": d["ecos"], "fg_years": {"2025": {"pbr": 2.0}}}
+                market.eq_run(d3, "k", now)
+                self.assertEqual(sorted(d3["eq"]["years"]), ["2023", "2024", "2025"])     # 첫날 3개는 받고
+                n = len(calls)
+                self.assertIn("더 받지 않음", market.eq_run(d3, "k", now)); self.assertEqual(len(calls), n)   # 어긋나면 호출 없음
             ser = market.eq_pbr_series(d)
             self.assertAlmostEqual(ser["202512"], 1.3); self.assertAlmostEqual(ser["202601"], 1.4)
             self.assertAlmostEqual(ser["202511"], 900e12 * 1.2 / 900e12)          # 1~11월은 전년 말 자본
