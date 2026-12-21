@@ -1643,6 +1643,7 @@ class T(unittest.TestCase):
                 msg = market.eq_work(now, "k", call=fake_dart, sleep=lambda s: None, budget=30)
                 self.assertIn("내일 이어서", msg)                                  # 하루 한도
                 self.assertLessEqual(len(calls), 31)                                 # 별도로 다시 부르는 1번까지
+                self.assertGreater(sum(market.eq_pending(market.eq_load(), now).values()), 0)   # 받는 중인 해는 '못 찾은 곳' 대신 남은 수
                 market.eq_work(now + dt.timedelta(days=1), "k", call=fake_dart, sleep=lambda s: None, budget=400)
             E = market.eq_load()
             ys = market.eq_years(E)
@@ -1650,6 +1651,7 @@ class T(unittest.TestCase):
             self.assertEqual(ys["2025"]["equity"], tot(100)); self.assertEqual(ys["2023"]["equity"], tot(80))
             self.assertEqual(ys["2025"]["n_sep"], 9)                                                      # 짝수 9곳 별도
             self.assertEqual(ys["2025"]["missing"], ["회사000020"])
+            self.assertEqual(set(market.eq_pending(E, now).values()), {0})                                 # 다 받으면 남은 곳 0(상장폐지는 확정 '못 찾은 곳')
             self.assertIn("2013", ys)                                                                     # 마지막 창(2015 → 2013)
             n15 = [c for c in calls if c[1] == 2015]
             self.assertTrue(n15)

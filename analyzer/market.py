@@ -668,6 +668,27 @@ def eq_pbr_series(d, E=None):
     return out
 
 
+def eq_pending(E, now=None):
+    """연도별 3년치 창을 아직 부르지 않은 회사 수 → {연도: n}. 0이면 그해 목록은 한 번씩 다 부름"""
+    now = now or dt.datetime.now()
+    win = {}
+    for w in _windows(_eq_last(now)):
+        for y in (w, w - 1, w - 2):
+            win.setdefault(y, w)
+    out = {}
+    for y, L in (E.get("lists") or {}).items():
+        n, w = 0, win.get(int(y))
+        for crno, f in (L.get("firms") or {}).items():
+            code = f["code"]
+            if y in ((E.get("dart") or {}).get(code) or {}):
+                continue
+            tried = (E.get("tried") or {}).get(code) or []
+            if w is not None and w not in tried:            # 3년치 창을 아직 안 부름(그해 보고서로 한 번 더 부르는 것은 세지 않음)
+                n += 1
+        out[y] = n
+    return out
+
+
 def _eq_status(d):
     E = eq_load()
     if not E.get("lists") and not E.get("note"):
@@ -679,7 +700,8 @@ def _eq_status(d):
             "running": _EQ_RUN["on"], "calls_today": (E.get("calls") or {}).get(today, 0), "per_day": EQ_DART_PER_DAY,
             "check": eq_check_E(E, fg)["text"],
             "cover": {y: f"{v['n_hit']}/{v['n_list']}" for y, v in ys.items()},
-            "missing": {y: v["missing"] for y, v in ys.items()}}
+            "missing": {y: v["missing"] for y, v in ys.items()},
+            "pending": eq_pending(E)}
 
 
 def _pbr_why(d):
@@ -1149,7 +1171,7 @@ def summary(d=None, now=None):
     rows, axes = [], {}
     for key, name, axis, hot_high, unit, src in IND:
         if key == "pbr" and eqs:
-            src = "계산: ECOS 월말 시가총액 ÷ 코스피 상장사 자본 합계(공공데이터포털 기업재무정보·상장종목정보, 연결 우선 총자본)"
+            src = "계산: ECOS 월말 시가총액 ÷ 코스피 상장사 지배주주 자본 합계(DART 사업보고서, 연결 없으면 별도 · 상장 목록: 공공데이터포털 KRX상장종목정보)"
         ser = S.get(key) or {}
         cur_m = max((m for m in ser if m <= asof), default=None)
         if cur_m is None:
