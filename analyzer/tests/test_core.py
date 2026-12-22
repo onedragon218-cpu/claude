@@ -1620,7 +1620,13 @@ class T(unittest.TestCase):
                 q = dict(up.parse_qsl(up.urlparse(req.full_url).query))
                 items = listed_rows(q["basDt"])
                 return R(_j.dumps({"response": {"header": {"resultCode": "00"}, "body": {"totalCount": len(items), "items": {"item": items} if items else ""}}}).encode())
-            corp = {code: {"corp_code": "C" + code} for code in firms.values() if code != "000020"}   # 000020은 상장폐지(고유번호 없음)
+            corp = {code: {"corp_code": "C" + code} for code in firms.values() if code != "000020"}   # 000020은 상장폐지(지금 상장 목록에 없음)
+            # 상장폐지 회사: DART 전체 목록에서 이름이 같은 후보 2곳 → 법인등록번호가 같은 'D000020'만 씀(12-22)
+            names = {"회사000020": ["X000099", "D000020"]}
+            jur = {"X000099": "9990000000000", "D000020": "1101110000020"}
+            jcalls = []
+            def fake_jurir(cc):
+                jcalls.append(cc); return jur.get(cc, "")
             calls = []
             def fake_dart(cc, w, fs):
                 calls.append((cc, w, fs))
@@ -1634,23 +1640,26 @@ class T(unittest.TestCase):
                 else:
                     lst = []
                 return {"status": "000" if lst else "013", "list": lst}
-            tot = lambda k: sum(k * int(c) for c in firms.values() if c != "000020")          # 1~19
+            tot = lambda k: sum(k * int(c) for c in firms.values())          # 1~20(상장폐지 000020도 법인등록번호로 찾음)
             # FnGuide 지배 순자산(억원) — 2025: 100×Σ, 2024: 90×Σ (같게), 2023: 80×Σ
             fg = {"2025": {"equity": tot(100) / 1e8}, "2024": {"equity": tot(90) / 1e8}, "2023": {"equity": tot(80) / 1e8}}
             market.save({"fg_years": fg, "ecos": {"cap": {"202512": tot(100) * 1.5 / 1000, "202601": tot(100) * 1.6 / 1000, "202511": tot(90) * 1.2 / 1000}}})
             now = dt.datetime(2026, 12, 18, 15, 0)
-            with mock.patch.object(market.urllib.request, "urlopen", fake_open), mock.patch.object(dart, "corp_list", lambda *a, **k: corp):
-                msg = market.eq_work(now, "k", call=fake_dart, sleep=lambda s: None, budget=30)
+            with mock.patch.object(market.urllib.request, "urlopen", fake_open), mock.patch.object(dart, "corp_list", lambda *a, **k: corp), mock.patch.object(dart, "corp_names", lambda *a, **k: names):
+                msg = market.eq_work(now, "k", call=fake_dart, sleep=lambda s: None, budget=30, jurir=fake_jurir)
                 self.assertIn("내일 이어서", msg)                                  # 하루 한도
                 self.assertLessEqual(len(calls), 31)                                 # 별도로 다시 부르는 1번까지
                 self.assertGreater(sum(market.eq_pending(market.eq_load(), now).values()), 0)   # 받는 중인 해는 '못 찾은 곳' 대신 남은 수
-                market.eq_work(now + dt.timedelta(days=1), "k", call=fake_dart, sleep=lambda s: None, budget=400)
+                market.eq_work(now + dt.timedelta(days=1), "k", call=fake_dart, sleep=lambda s: None, budget=400, jurir=fake_jurir)
             E = market.eq_load()
             ys = market.eq_years(E)
-            self.assertEqual(ys["2025"]["n_list"], 20); self.assertEqual(ys["2025"]["n_hit"], 19)       # 우선주는 한 법인, 코스닥 제외
+            self.assertEqual(ys["2025"]["n_list"], 20); self.assertEqual(ys["2025"]["n_hit"], 20)       # 우선주는 한 법인, 코스닥 제외, 상장폐지도 찾음
             self.assertEqual(ys["2025"]["equity"], tot(100)); self.assertEqual(ys["2023"]["equity"], tot(80))
-            self.assertEqual(ys["2025"]["n_sep"], 9)                                                      # 짝수 9곳 별도
-            self.assertEqual(ys["2025"]["missing"], ["회사000020"])
+            self.assertEqual(ys["2025"]["n_sep"], 10)                                                     # 짝수 10곳 별도
+            self.assertEqual(ys["2025"]["missing"], [])
+            self.assertEqual(E["corp_fix"]["000020"], "D000020")                                         # 법인등록번호가 같은 후보만
+            self.assertEqual(jcalls, ["X000099", "D000020"])                                             # 확인은 한 번만(그 뒤엔 저장값)
+            self.assertTrue(any(c[0] == "D000020" for c in calls)); self.assertFalse(any(c[0] == "X000099" for c in calls))
             self.assertEqual(set(market.eq_pending(E, now).values()), {0})                                 # 다 받으면 남은 곳 0(상장폐지는 확정 '못 찾은 곳')
             self.assertIn("2013", ys)                                                                     # 마지막 창(2015 → 2013)
             n15 = [c for c in calls if c[1] == 2015]
@@ -1662,15 +1671,25 @@ class T(unittest.TestCase):
             self.assertAlmostEqual(ser["202511"], round(tot(90) * 1.2 / tot(90), 3))
             # 다 받은 뒤엔 호출 없음
             n = len(calls)
-            with mock.patch.object(market.urllib.request, "urlopen", fake_open), mock.patch.object(dart, "corp_list", lambda *a, **k: corp):
-                market.eq_work(now + dt.timedelta(days=2), "k", call=fake_dart, sleep=lambda s: None)
+            with mock.patch.object(market.urllib.request, "urlopen", fake_open), mock.patch.object(dart, "corp_list", lambda *a, **k: corp), mock.patch.object(dart, "corp_names", lambda *a, **k: names):
+                market.eq_work(now + dt.timedelta(days=2), "k", call=fake_dart, sleep=lambda s: None, jurir=fake_jurir)
             self.assertEqual(len(calls), n)
+            # 예전 판에서 고유번호가 없어 건너뛴 곳(창은 '부름'으로 기록됨, 확인 기록 없음)도 다시 찾음
+            E = market.eq_load(); del E["corp_fix"]["000020"]
+            E["dart"]["000020"] = {y: v for y, v in E["dart"]["000020"].items() if y >= "2023"}; market.eq_save(E)   # 검산 연도는 두고 그 전만 지움
+            self.assertGreater(sum(market.eq_pending(market.eq_load(), now).values()), 0)
+            with mock.patch.object(market.urllib.request, "urlopen", fake_open), mock.patch.object(dart, "corp_list", lambda *a, **k: corp), mock.patch.object(dart, "corp_names", lambda *a, **k: names):
+                market.eq_work(now + dt.timedelta(days=2), "k", call=fake_dart, sleep=lambda s: None, jurir=fake_jurir)
+            E = market.eq_load()
+            self.assertEqual(E["corp_fix"]["000020"], "D000020"); self.assertIn("2022", E["dart"]["000020"]); self.assertIn("2013", E["dart"]["000020"])
+            self.assertEqual(set(market.eq_pending(E, now).values()), {0})
+            n = len(calls)
             # 검산 어긋나면(FnGuide 2025를 10% 크게) 월별 PBR을 쓰지 않고, 더 받지도 않음
             fg2 = dict(fg); fg2["2025"] = {"equity": tot(100) * 1.1 / 1e8}
             d = market.load(); d["fg_years"] = fg2; market.save(d)
             self.assertFalse(market.eq_check_E(E)["ok"]); self.assertEqual(market.eq_pbr_series(market.load(), E), {})
-            with mock.patch.object(dart, "corp_list", lambda *a, **k: corp):
-                self.assertIn("더 받지 않음", market.eq_work(now + dt.timedelta(days=3), "k", call=fake_dart, sleep=lambda s: None))
+            with mock.patch.object(dart, "corp_list", lambda *a, **k: corp), mock.patch.object(dart, "corp_names", lambda *a, **k: names):
+                self.assertIn("더 받지 않음", market.eq_work(now + dt.timedelta(days=3), "k", call=fake_dart, sleep=lambda s: None, jurir=fake_jurir))
             self.assertEqual(len(calls), n)
         finally:
             config.DATA_DIR = old

@@ -496,6 +496,44 @@ def corp_code(stock_code):
     return m[stock_code]
 
 
+def norm_name(s):
+    """회사 이름 비교용: (주)·㈜·주식회사·공백·기호를 빼고 소문자로"""
+    s = re.sub(r"\(주\)|㈜|주식회사|\(유\)|유한회사", "", str(s or ""))
+    return re.sub(r"[\s\.\,·\-&()\[\]]", "", s).lower()
+
+
+def corp_names(refresh_days=30, allow_download=True):
+    """DART 전체 회사(상장폐지·비상장 포함) {정리한 이름: [corp_code, …]}. data/corp_names.json에 저장.
+    상장폐지 회사는 corp_list(지금 상장 종목코드)에 없어서 따로 둠(2026-12-22, 과거 PBR)"""
+    import time
+    cache = os.path.join(config.DATA_DIR, "corp_names.json")
+    fresh = os.path.exists(cache) and (time.time() - os.path.getmtime(cache)) < refresh_days * 86400
+    if os.path.exists(cache) and (fresh or not allow_download or not has_key()):
+        with open(cache, encoding="utf-8") as f:
+            return json.load(f)
+    if not has_key():
+        return {}
+    raw = _get("corpCode.xml")
+    z = zipfile.ZipFile(io.BytesIO(raw))
+    xml = z.read(z.namelist()[0]).decode("utf-8")
+    m = {}
+    for blk in re.findall(r"<list>(.*?)</list>", xml, re.S):
+        cc = re.search(r"<corp_code>(\d+)</corp_code>", blk)
+        nm = re.search(r"<corp_name>(.*?)</corp_name>", blk)
+        if cc and nm:
+            m.setdefault(norm_name(nm.group(1)), []).append(cc.group(1))
+    os.makedirs(os.path.dirname(cache), exist_ok=True)
+    with open(cache, "w", encoding="utf-8") as f:
+        json.dump(m, f, ensure_ascii=False)
+    return m
+
+
+def company_jurir(corp):
+    """DART 기업개황의 법인등록번호(숫자 13자리, 없으면 '')"""
+    d = get_json("company.json", corp_code=corp)
+    return re.sub(r"\D", "", str(d.get("jurir_no") or ""))
+
+
 def fetch_statement(corp, year, reprt="11011", fs_div="CFS"):
     return get_json("fnlttSinglAcntAll.json", corp_code=corp, bsns_year=str(year), reprt_code=reprt, fs_div=fs_div)
 

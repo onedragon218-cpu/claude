@@ -433,7 +433,8 @@ LISTED_URL = "https://apis.data.go.kr/1160100/GetKrxListedInfoService_V3/getItem
 EQ_TOL = 0.03
 EQ_FROM = 2013              # DART 재무 API는 2015 사업연도부터(전전기로 2013까지)
 EQ_DART_FROM = 2015
-EQ_DART_PER_DAY = 400       # DART 하루 한도(20,000)의 2%
+EQ_DART_PER_DAY = 5000      # DART 하루 한도(20,000)의 25% — 2026-12-22 사용자 요청으로 400에서 올림(1초 간격은 그대로)
+EQ_FIX_MAX = 5              # 상장폐지 회사: 이름이 같은 DART 회사 후보를 법인등록번호로 확인하는 최대 수
 EQ_GAP_DART = 1.0
 EQ_COVER = 0.95             # 그해 코스피 법인 중 자본을 찾은 비율이 이보다 낮으면 그해는 쓰지 않음
 EQ_SAVE_EVERY = 25
@@ -516,11 +517,12 @@ def _dart_equity(corp, w, call):
     return out, n
 
 
-def eq_work(now, key, call=None, sleep=None, budget=EQ_DART_PER_DAY):
+def eq_work(now, key, call=None, sleep=None, budget=EQ_DART_PER_DAY, jurir=None):
     """하루 몫 배경 작업. 반환: 결과 문구. call(corp, year, fs) = DART 단일회사 전체 재무제표 JSON"""
     import time
     from .collectors import dart
     call = call or (lambda corp, y, fs: dart.fetch_statement(corp, y, "11011", fs))
+    jurir = jurir or dart.company_jurir
     sleep = time.sleep if sleep is None else sleep
     E = eq_load()
     for k in ("lists", "dart", "tried", "calls"):
@@ -534,7 +536,40 @@ def eq_work(now, key, call=None, sleep=None, budget=EQ_DART_PER_DAY):
         return E["note"]
     last = _eq_last(now)
     corp_map = dart.corp_list()
+    fix = E.setdefault("corp_fix", {})        # 지금 상장 목록에 없는 종목코드 → 법인등록번호로 확인한 DART 고유번호('' = 못 찾음)
+    names = {}
+    info = {}
+
+    def load_info():                          # 종목코드 → (법인등록번호, 그해 이름). 창마다 목록을 받은 뒤 다시
+        for y, L in sorted((E.get("lists") or {}).items()):
+            for crno, f in (L.get("firms") or {}).items():
+                info[f["code"]] = (crno, f.get("name") or "")
+        E["unmapped"] = sorted(c for c in info if c not in corp_map)
     done_calls, msgs = 0, []
+
+    def resolve(code):
+        """종목코드 → (DART 고유번호 또는 None, 부른 횟수). 상장폐지 회사는 이름 후보 중 법인등록번호가 정확히 같은 것만"""
+        cc = (corp_map.get(code) or {}).get("corp_code")
+        if cc:
+            return cc, 0
+        if code in fix:
+            return fix[code] or None, 0
+        if not names:
+            names.update(dart.corp_names() or {"": []})
+        crno, nm = info.get(code, ("", ""))
+        n, hit = 0, ""
+        for cand in (names.get(dart.norm_name(nm)) or [])[:EQ_FIX_MAX]:
+            j = jurir(cand)
+            n += 1
+            sleep(EQ_GAP_DART)
+            if crno and j == crno:
+                hit = cand
+                break
+        fix[code] = hit
+        if hit:
+            E["tried"][code] = []      # 고유번호가 없던 동안의 '부름' 기록은 실제로 부르지 않은 것 → 지우고 창마다 다시
+        return hit or None, n
+
     for w in _windows(last):
         years = [y for y in (w, w - 1, w - 2) if y >= EQ_FROM]
         for y in years:                                      # 이 창의 상장 목록(공공데이터포털, 연도당 1~3번)
@@ -542,6 +577,7 @@ def eq_work(now, key, call=None, sleep=None, budget=EQ_DART_PER_DAY):
                 day, lst = _kospi_list(key, y)
                 E["lists"][str(y)] = {"day": day, "firms": lst}
                 eq_save(E)
+        load_info()
         todo, direct = [], []
         for y in years:
             for crno, f in (E["lists"][str(y)].get("firms") or {}).items():
@@ -549,7 +585,7 @@ def eq_work(now, key, call=None, sleep=None, budget=EQ_DART_PER_DAY):
                 if str(y) in (E["dart"].get(code) or {}):
                     continue
                 tried = E["tried"].get(code) or []
-                if w not in tried:
+                if w not in tried or (code not in corp_map and code not in fix):   # 예전에 고유번호가 없어 건너뛴 곳도 다시
                     todo.append((code, w))
                 elif y not in tried and y >= EQ_DART_FROM:
                     direct.append((code, y))              # 3년치 응답에 그해가 없으면 그해 보고서로 한 번 더
@@ -559,14 +595,19 @@ def eq_work(now, key, call=None, sleep=None, budget=EQ_DART_PER_DAY):
                 E["note"] = f"오늘 DART {used}번 다 씀 — 내일 이어서(창 {w}: 남은 {len(tasks)}건)"
                 eq_save(E)
                 return E["note"]
-            cc = (corp_map.get(code) or {}).get("corp_code")
-            E["tried"].setdefault(code, []).append(wy)
-            if not cc:
-                continue                                   # 상장폐지 등으로 DART 고유번호를 못 찾음 → 못 찾은 곳으로 남음
             try:
+                cc, nf = resolve(code)
+                used += nf
+                done_calls += nf
+                E["calls"][today] = used
+                if wy not in (E["tried"].get(code) or []):
+                    E["tried"].setdefault(code, []).append(wy)
+                if not cc:
+                    continue                               # 법인등록번호가 같은 DART 회사를 못 찾음 → 못 찾은 곳으로 남음
                 got, n = _dart_equity(cc, wy, call)
             except dart.DartUnavailable as ex:
-                E["tried"][code].remove(wy)
+                if wy in (E["tried"].get(code) or []):
+                    E["tried"][code].remove(wy)
                 E["note"] = f"DART 멈춤: {str(ex)[:120]} — 다음에 이어서"
                 eq_save(E)
                 return E["note"]
@@ -676,6 +717,7 @@ def eq_pending(E, now=None):
         for y in (w, w - 1, w - 2):
             win.setdefault(y, w)
     out = {}
+    unm, fix = set(E.get("unmapped") or []), E.get("corp_fix") or {}
     for y, L in (E.get("lists") or {}).items():
         n, w = 0, win.get(int(y))
         for crno, f in (L.get("firms") or {}).items():
@@ -683,7 +725,7 @@ def eq_pending(E, now=None):
             if y in ((E.get("dart") or {}).get(code) or {}):
                 continue
             tried = (E.get("tried") or {}).get(code) or []
-            if w is not None and w not in tried:            # 3년치 창을 아직 안 부름(그해 보고서로 한 번 더 부르는 것은 세지 않음)
+            if w is not None and (w not in tried or (code in unm and code not in fix)):   # 창을 아직 안 부름, 또는 상장폐지 회사 확인 전
                 n += 1
         out[y] = n
     return out
@@ -710,7 +752,7 @@ def _pbr_why(d):
     if not datagokr_key() or not dart.has_key():
         return "공공데이터포털·DART 키가 있으면 과거 PBR을 배경에서 계산(또는 거래소 파일 가져오기)"
     if not st:
-        return "과거 PBR 채우기 시작 전(배경 작업, DART 하루 400번까지)"
+        return f"과거 PBR 채우기 시작 전(배경 작업, DART 하루 {EQ_DART_PER_DAY:,}번까지)"
     return (f"과거 PBR 채우는 중: {', '.join(st['years']) or '아직 없음'} 완료 · 오늘 DART {st['calls_today']}/{st['per_day']}번"
             f" · {st.get('check') or ''} · 최근: {st.get('note') or ''}")
 
