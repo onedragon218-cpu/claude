@@ -1631,6 +1631,8 @@ class T(unittest.TestCase):
             def fake_dart(cc, w, fs):
                 calls.append((cc, w, fs))
                 n = int(cc[1:])
+                if cc == "C000003" and w < 2023:   # 금융회사처럼: 2022년 보고서까지는 API에 없음
+                    return {"status": "013", "list": []}
                 if fs == "CFS" and n % 2:          # 홀수: 연결(지배기업 소유주지분), 짝수: 연결 없음 → 별도
                     lst = [{"bsns_year": str(w), "reprt_code": "11011", "rcept_no": "1", "sj_div": "BS", "account_id": "ifrs-full_EquityAttributableToOwnersOfParent",
                             "account_nm": "지배기업 소유주지분", "thstrm_amount": str(100 * n), "frmtrm_amount": str(90 * n), "bfefrmtrm_amount": str(80 * n)}]
@@ -1658,6 +1660,10 @@ class T(unittest.TestCase):
             self.assertEqual(ys["2025"]["n_sep"], 10)                                                     # 짝수 10곳 별도
             self.assertEqual(ys["2025"]["missing"], [])
             self.assertEqual(E["corp_fix"]["000020"], "D000020")                                         # 법인등록번호가 같은 후보만
+            fin = E["dart"]["000003"]                                                                     # 금융회사형: 2023년 보고서의 전기·전전기로 2022·2021
+            self.assertEqual(fin["2022"][0], 270.0); self.assertEqual(fin["2021"][0], 240.0); self.assertNotIn("2020", fin)
+            self.assertEqual(fin["2023"][0], 240.0)                                                       # 먼저 받은 값(2025년 보고서 전전기) 유지
+            self.assertIn("회사000003", ys["2020"]["missing"])
             self.assertEqual(jcalls, ["X000099", "D000020"])                                             # 확인은 한 번만(그 뒤엔 저장값)
             self.assertTrue(any(c[0] == "D000020" for c in calls)); self.assertFalse(any(c[0] == "X000099" for c in calls))
             self.assertEqual(set(market.eq_pending(E, now).values()), {0})                                 # 다 받으면 남은 곳 0(상장폐지는 확정 '못 찾은 곳')

@@ -578,47 +578,53 @@ def eq_work(now, key, call=None, sleep=None, budget=EQ_DART_PER_DAY, jurir=None)
                 E["lists"][str(y)] = {"day": day, "firms": lst}
                 eq_save(E)
         load_info()
-        todo, direct = [], []
-        for y in years:
-            for crno, f in (E["lists"][str(y)].get("firms") or {}).items():
-                code = f["code"]
-                if str(y) in (E["dart"].get(code) or {}):
-                    continue
-                tried = E["tried"].get(code) or []
-                if w not in tried or (code not in corp_map and code not in fix):   # 예전에 고유번호가 없어 건너뛴 곳도 다시
-                    todo.append((code, w))
-                elif y not in tried and y >= EQ_DART_FROM:
-                    direct.append((code, y))              # 3년치 응답에 그해가 없으면 그해 보고서로 한 번 더
-        tasks = list(dict.fromkeys(todo + direct))
-        for code, wy in tasks:
-            if used >= budget:
-                E["note"] = f"오늘 DART {used}번 다 씀 — 내일 이어서(창 {w}: 남은 {len(tasks)}건)"
-                eq_save(E)
-                return E["note"]
-            try:
-                cc, nf = resolve(code)
-                used += nf
-                done_calls += nf
+        for _pass in range(4):                 # 같은 창 안에서 빠진 해를 대체 보고서로 다시(최대 4번)
+            todo, direct = [], []
+            for y in years:
+                for crno, f in (E["lists"][str(y)].get("firms") or {}).items():
+                    code = f["code"]
+                    if str(y) in (E["dart"].get(code) or {}):
+                        continue
+                    tried = E["tried"].get(code) or []
+                    if w not in tried or (code not in corp_map and code not in fix):   # 예전에 고유번호가 없어 건너뛴 곳도 다시
+                        todo.append((code, w))
+                    else:   # 3년치 응답에 그해가 없으면 그해 → 다음 해(전기) → 그다음 해(전전기) 보고서로 한 번씩
+                        for ry in (y, y + 1, y + 2):      # 금융회사는 2022년 보고서까지 API에 없고 2023년 보고서의 전기·전전기로만 받음(12-22 확인)
+                            if ry not in tried and EQ_DART_FROM <= ry <= last:
+                                direct.append((code, ry))
+                                break
+            tasks = list(dict.fromkeys(todo + direct))
+            if not tasks:
+                break
+            for code, wy in tasks:
+                if used >= budget:
+                    E["note"] = f"오늘 DART {used}번 다 씀 — 내일 이어서(창 {w}: 남은 {len(tasks)}건)"
+                    eq_save(E)
+                    return E["note"]
+                try:
+                    cc, nf = resolve(code)
+                    used += nf
+                    done_calls += nf
+                    E["calls"][today] = used
+                    if wy not in (E["tried"].get(code) or []):
+                        E["tried"].setdefault(code, []).append(wy)
+                    if not cc:
+                        continue                               # 법인등록번호가 같은 DART 회사를 못 찾음 → 못 찾은 곳으로 남음
+                    got, n = _dart_equity(cc, wy, call)
+                except dart.DartUnavailable as ex:
+                    if wy in (E["tried"].get(code) or []):
+                        E["tried"][code].remove(wy)
+                    E["note"] = f"DART 멈춤: {str(ex)[:120]} — 다음에 이어서"
+                    eq_save(E)
+                    return E["note"]
+                used += n
+                done_calls += n
                 E["calls"][today] = used
-                if wy not in (E["tried"].get(code) or []):
-                    E["tried"].setdefault(code, []).append(wy)
-                if not cc:
-                    continue                               # 법인등록번호가 같은 DART 회사를 못 찾음 → 못 찾은 곳으로 남음
-                got, n = _dart_equity(cc, wy, call)
-            except dart.DartUnavailable as ex:
-                if wy in (E["tried"].get(code) or []):
-                    E["tried"][code].remove(wy)
-                E["note"] = f"DART 멈춤: {str(ex)[:120]} — 다음에 이어서"
-                eq_save(E)
-                return E["note"]
-            used += n
-            done_calls += n
-            E["calls"][today] = used
-            for y, (v, basis) in got.items():
-                E["dart"].setdefault(code, {})[str(y)] = [v, basis]
-            if done_calls % EQ_SAVE_EVERY < n:
-                eq_save(E)
-            sleep(EQ_GAP_DART)
+                for y, (v, basis) in got.items():
+                    E["dart"].setdefault(code, {}).setdefault(str(y), [v, basis])     # 먼저 받은 값 유지(대체 보고서로 덮지 않음)
+                if done_calls % EQ_SAVE_EVERY < n:
+                    eq_save(E)
+                sleep(EQ_GAP_DART)
         eq_save(E)
         chk = eq_check_E(E)
         if chk["ok"] is False:
@@ -743,7 +749,8 @@ def _eq_status(d):
             "check": eq_check_E(E, fg)["text"],
             "cover": {y: f"{v['n_hit']}/{v['n_list']}" for y, v in ys.items()},
             "missing": {y: v["missing"] for y, v in ys.items()},
-            "pending": eq_pending(E)}
+            "pending": eq_pending(E),
+            "nolist": sorted((y for y, L in (E.get("lists") or {}).items() if not (L.get("firms") or {})), reverse=True)}
 
 
 def _pbr_why(d):
