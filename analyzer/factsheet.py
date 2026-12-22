@@ -25,6 +25,19 @@ def _e(v):
     return None if v is None else v / 1e8
 
 
+def _latest_close(asof, today, now=None):
+    """장 마감(15:40) 전 평일이면 직전 평일 종가가 가장 최근 종가 → 날짜가 달라도 경고하지 않음(2026-12-22).
+    공휴일은 모르므로 직전 '평일'만 인정(공휴일이 끼면 경고가 그대로 남음 — 보수적으로)"""
+    import datetime as _d
+    now = now or _d.datetime.now()
+    if not asof or now.date() != today or today.weekday() >= 5 or now.strftime("%H:%M") >= "15:40":
+        return False
+    prev = today - _d.timedelta(days=1)
+    while prev.weekday() >= 5:
+        prev -= _d.timedelta(days=1)
+    return asof == prev.isoformat()
+
+
 class Ctx:
     """한 회사의 기준 자료. goodco.Data를 그대로 씀(같은 값·같은 식)"""
 
@@ -91,7 +104,7 @@ def shares(c):
         got = str(pr["created_at"] or "")
         if got[:10] == out["price_asof"] and len(got) >= 16 and "09:00" <= got[11:16] < "15:40":     # 장 중(PC 시각 기준)에 받은 값
             out["price_kind"] = f"장중 값({got[11:16]}에 받음 — 종가 아님)"
-        if out["price_asof"] != today:
+        if out["price_asof"] != today and not _latest_close(out["price_asof"], c.today):
             out["price_warn"] = (f"[경고] 주가 기준일 {out['price_asof']} — 오늘({today})과 다름"
                                  "(휴장일이 아니면 [갱신]으로 다시 받을 것 · 계산은 이 값으로 통일)")
     # A1: 주식 수 기준일 뒤 주식분할·병합·소각 공시(원문에서 읽은 비율·수량)를 반영한 값 — 계산값
@@ -532,7 +545,18 @@ def segment_jumps(conn, code):
     a = {h["name"]: h["pct"] for h in hist if h["as_of"] == dates[-2] and h["pct"] is not None}
     b = {h["name"]: h["pct"] for h in hist if h["as_of"] == dates[-1] and h["pct"] is not None}
     out = []
-    for nm in sorted(set(a) | set(b)):
+    # 이름만 바뀐 줄(예: '제품' → '제품(치과용 임플란트와 장비)'): 사라진 이름과 새 이름의 앞부분이 같고 비중 차이가 작으면 한 줄로(2026-12-22)
+    base = lambda n: n.split("(")[0].strip()
+    gone = [n for n in a if n not in b and (a[n] or 0) > 0]
+    new = [n for n in b if n not in a]
+    renamed = {}
+    for g in gone:
+        m = [n for n in new if n not in renamed.values() and base(n) == base(g) and b[n] is not None and abs(b[n] - a[g]) <= SEG_JUMP]
+        if len(m) == 1:
+            renamed[g] = m[0]
+    for g, n in sorted(renamed.items()):
+        out.append(f"'{g}' {a[g]:.1f}% → '{n}' {b[n]:.1f}%({dates[-2]} → {dates[-1]}) — 이름만 바뀐 것으로 보임(앞 이름이 같고 비중 차이 {abs(b[n] - a[g]):.1f}%p — 앱 추정, 원문 확인 권장)")
+    for nm in sorted((set(a) | set(b)) - set(renamed) - set(renamed.values())):
         x, y = a.get(nm), b.get(nm)
         if x is not None and x > 0 and (y is None or y == 0):
             out.append(f"'{nm}' {x:.1f}% → {'0.0%' if y == 0 else '목록에서 사라짐'}({dates[-2]} → {dates[-1]}) — 재분류 가능성 — 원문 확인 필요"

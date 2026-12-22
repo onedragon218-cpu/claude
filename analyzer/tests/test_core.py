@@ -1908,6 +1908,22 @@ class T(unittest.TestCase):
         finally:
             segments.mix_history = orig
         self.assertEqual(len(j), 1); self.assertIn("'필름/전자재료군' 0.0%(2026-09-30) — 예전 2025-12-31 6.0%", j[0])
+        try:   # 이름만 바뀐 줄(덴티움 2026-12-22): 사라짐·새로 생김 3줄 대신 '이름만 바뀐 것으로 보임' 2줄
+            segments.mix_history = lambda c, k: [{"as_of": "2026-06-30", "name": "제품", "pct": 87.2}, {"as_of": "2026-06-30", "name": "상품", "pct": 8.9},
+                                                 {"as_of": "2026-09-30", "name": "제품(치과용 임플란트와 장비)", "pct": 87.8},
+                                                 {"as_of": "2026-09-30", "name": "상품(치과용합성골, 크라운)", "pct": 9.0}]
+            j = fs.segment_jumps(conn, code)
+        finally:
+            segments.mix_history = orig
+        self.assertEqual(len(j), 2, j); self.assertTrue(all("이름만 바뀐 것으로 보임" in x for x in j))
+        self.assertFalse(any("사라짐" in x or "새로 생김" in x for x in j))
+        import datetime as _d
+        # 장 마감 전 평일: 직전 평일 종가면 '주가 기준일 다름' 경고를 내지 않음(월요일 오전엔 금요일 종가)
+        T = _d.date(2026, 12, 22)
+        self.assertTrue(fs._latest_close("2026-12-21", T, _d.datetime(2026, 12, 22, 13, 20)))
+        self.assertFalse(fs._latest_close("2026-12-21", T, _d.datetime(2026, 12, 22, 16, 0)))
+        self.assertTrue(fs._latest_close("2026-12-18", _d.date(2026, 12, 21), _d.datetime(2026, 12, 21, 10, 0)))
+        self.assertFalse(fs._latest_close("2026-12-17", _d.date(2026, 12, 21), _d.datetime(2026, 12, 21, 10, 0)))
         conn.close()
 
     def test_v42_prompt_parts_and_v41_kept(self):
