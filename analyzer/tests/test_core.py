@@ -1690,6 +1690,13 @@ class T(unittest.TestCase):
             self.assertEqual(E["corp_fix"]["000020"], "D000020"); self.assertIn("2022", E["dart"]["000020"]); self.assertIn("2013", E["dart"]["000020"])
             self.assertEqual(set(market.eq_pending(E, now).values()), {0})
             n = len(calls)
+            # 오래된 해(2022, FnGuide 4번째 연도)만 어긋나면 그해만 빼고 씀 · 최근 3개 연도는 그대로
+            fg3 = dict(fg); fg3["2022"] = {"equity": tot(100) * 9 / 1e8}
+            ck = market.eq_check_E(E, {k: v["equity"] for k, v in fg3.items()})
+            self.assertTrue(ck["ok"]); self.assertEqual(ck["bad"], ["2022"])
+            d3 = market.load(); d3["fg_years"] = fg3; d3["ecos"]["cap"]["202206"] = 1.0; d3["ecos"]["cap"]["202306"] = 1.0
+            s3 = market.eq_pbr_series(d3, E)
+            self.assertNotIn("202306", s3); self.assertIn("202206", s3); self.assertIn("202512", s3)    # 2023년 1~11월(분모 2022)만 빠짐
             # 검산 어긋나면(FnGuide 2025를 10% 크게) 월별 PBR을 쓰지 않고, 더 받지도 않음
             fg2 = dict(fg); fg2["2025"] = {"equity": tot(100) * 1.1 / 1e8}
             d = market.load(); d["fg_years"] = fg2; market.save(d)

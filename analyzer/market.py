@@ -693,18 +693,23 @@ def eq_check_E(E, fg=None):
         return {"ok": None, "text": "검산 전(FnGuide와 겹치는 연도의 자본을 아직 다 못 받음)"}
     rows = [(y, v["equity"] / (fg[y] * 1e8) - 1, v) for y, v in both]
     txt = " · ".join(f"{y} {v['equity'] / 1e12:,.0f}조 vs {fg[y] / 1e4:,.0f}조({r * 100:+.1f}%)" for y, r, v in rows)
-    if any(abs(r) > EQ_TOL for y, r, v in rows):
-        return {"ok": False, "text": f"검산 어긋남(지배주주 자본 합계 vs FnGuide 지배 순자산 ±{EQ_TOL * 100:.0f}% 밖, 쓰지 않음): {txt}"}
-    return {"ok": True, "text": f"검산 맞음(지배주주 자본 합계 vs FnGuide ±{EQ_TOL * 100:.0f}% 안): {txt}"}
+    bad = [y for y, r, v in rows if abs(r) > EQ_TOL]
+    core = [y for y, r, v in rows][-3:]           # 가장 최근 3개 연도(지금 PBR의 분모) — 여기가 어긋나면 전체를 쓰지 않음
+    if any(y in core for y in bad):
+        return {"ok": False, "bad": bad, "text": f"검산 어긋남(지배주주 자본 합계 vs FnGuide 지배 순자산 ±{EQ_TOL * 100:.0f}% 밖, 쓰지 않음): {txt}"}
+    if bad:     # 더 오래된 해만 어긋나면 그해만 빼고 씀(2026-12-22: 금융회사 2021·2022를 대체 보고서로 받으면서)
+        return {"ok": True, "bad": bad, "text": f"검산 맞음(최근 3개 연도 ±{EQ_TOL * 100:.0f}% 안) · {'·'.join(bad)}는 어긋나 그해만 쓰지 않음: {txt}"}
+    return {"ok": True, "bad": [], "text": f"검산 맞음(지배주주 자본 합계 vs FnGuide ±{EQ_TOL * 100:.0f}% 안): {txt}"}
 
 
 def eq_pbr_series(d, E=None):
     """검산 통과 때만 월별 PBR(계산) {YYYYMM: 값}. 찾은 비율 EQ_COVER 미만인 해의 자본은 쓰지 않음"""
     E = eq_load() if E is None else E
     fg = {k: v.get("equity") for k, v in (d.get("fg_years") or {}).items()}
-    if eq_check_E(E, fg)["ok"] is not True:
+    chk = eq_check_E(E, fg)
+    if chk["ok"] is not True:
         return {}
-    ys = {int(y): v["equity"] for y, v in eq_years(E).items() if v["cover"] >= EQ_COVER and v["equity"] > 0}
+    ys = {int(y): v["equity"] for y, v in eq_years(E).items() if v["cover"] >= EQ_COVER and v["equity"] > 0 and y not in chk["bad"]}
     cap = ((d.get("ecos") or {}).get("cap") or {})
     out = {}
     for m, c in cap.items():
@@ -744,7 +749,8 @@ def _eq_status(d):
     fg = {k: v.get("equity") for k, v in (d.get("fg_years") or {}).items()}
     ys = eq_years(E)
     today = dt.date.today().isoformat()
-    return {"years": sorted(y for y, v in ys.items() if v["cover"] >= EQ_COVER), "note": E.get("note"),
+    bad = eq_check_E(E, fg).get("bad") or []
+    return {"years": sorted(y for y, v in ys.items() if v["cover"] >= EQ_COVER and y not in bad), "note": E.get("note"),
             "running": _EQ_RUN["on"], "calls_today": (E.get("calls") or {}).get(today, 0), "per_day": EQ_DART_PER_DAY,
             "check": eq_check_E(E, fg)["text"],
             "cover": {y: f"{v['n_hit']}/{v['n_list']}" for y, v in ys.items()},
