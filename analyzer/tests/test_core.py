@@ -1499,9 +1499,26 @@ class T(unittest.TestCase):
                 bad = market.import_krx(f("201001", "201212", scale=0.5), "kosdaq.csv", d=d)
                 self.assertFalse(bad["ok"]); self.assertEqual(row()["n"], 274)
             self.assertIn("엑셀", market.import_krx(b"PK\x03\x04", "x.xlsx", d=d)["why"])
-            for i in range(1, 14):                                                                   # 12개월 넘게는 잇지 않음
-                y, m = divmod(2026 * 12 + 9 + i, 12); d["ecos"]["close"][f"{y}{m + 1:02d}"] = 2000.0
-            self.assertEqual(max(market.krx_pbr_series(d)[0]), "202707")
+            c0 = close["202610"]                                                                     # 지금 PBR: 공공데이터포털 종가와 같은 날만
+            d["krx"]["2026-12-22"] = {"pbr": 1.30, "close": 900.0}
+            self.assertNotEqual((market.krx_pbr_now(d) or {}).get("asof"), "2026-12-22")
+            d["dg_daily"] = {"2026-10-30": {"close": c0, "cap": 1.0}, "2026-12-22": {"close": 900.0, "cap": 1.0}}
+            with mock.patch.object(market, "dg_check", return_value={"ok": True, "text": ""}):
+                self.assertEqual(market.krx_pbr_now(d)["value"], 1.30)
+                d["dg_daily"]["2026-12-24"] = {"close": 990.0, "cap": 1.0}
+                self.assertEqual(market.krx_pbr_now(d)["value"], 1.43)
+                self.assertTrue(any("한국거래소): 1.43배" in x for x in market.prompt_lines(d)))
+                d["dg_daily"]["2027-04-01"] = {"close": 990.0, "cap": 1.0}
+                self.assertIsNone(market.krx_pbr_now(d))                                              # 3개월 넘으면 내지 않음
+            del d["krx"]["2026-12-22"], d["dg_daily"]
+            self.assertEqual(market.pbr_steps(d), [])
+            k7 = max(k for k in d["krx"] if k.startswith("2026-07")); d["krx"][k7]["pbr"] = 1.0
+            self.assertEqual(len(market.pbr_steps(d)), 1); self.assertIn("2026-07: 1.27→1.00", market.pbr_steps(d)[0])
+            d["ecos"]["close"]["202611"] = 1300.0                                                     # 파일 뒤 4개월째: 잇지 않고 위치도 내지 않음
+            self.assertEqual(max(market.krx_pbr_series(d)[0]), "202610")
+            with mock.patch.object(market, "eq_pbr_series", return_value=eq):
+                r = row()
+                self.assertIsNone(r["score"]); self.assertEqual((r["asof"], r["n"]), ("2026-07", 271)); self.assertIn("새 파일", r["why"])
         finally:
             config.DATA_DIR = old
 

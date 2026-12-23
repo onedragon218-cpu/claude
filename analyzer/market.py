@@ -47,7 +47,9 @@ MIN_HIST = 60          # 자국 위치를 내는 최소 월 수
 HOT, COLD = 80, 20
 RETRY_H = 2            # 받기 실패 뒤 다시 시도까지(시간)
 KRX_CLOSE_TOL = 0.001  # 거래소 파일 월말 종가 vs ECOS 월말 종가(같은 거래소 값이라 사실상 같아야 함)
-KRX_EXT_M = 12         # 거래소 파일 마지막 달 뒤로 지수 변화로 이어 계산하는 최대 달 수(순자산 갱신 전까지만)
+KRX_EXT_M = 3          # 거래소 파일 마지막 달 뒤로 지수 변화로 이어 계산하는 최대 달 수. 12→3(2026-12-23: 10개월 이은 1.84배가 실제 1.43배와 29% 어긋남 — 거래소는 해 중간에도 순자산을 갱신)
+KRX_OLD_M = 12         # 그 뒤로도 이 달 수까지는 거래소 값을 보여 주되 위치·점수는 내지 않음(새 파일 필요)
+PBR_STEP = 0.05        # PBR 계단: 지수 변화로 설명되지 않는 PBR 변화가 이보다 크면 순자산 기준 교체로 보임
 FG_TOL = 0.20          # 거래소 파일 연말 PBR vs FnGuide 연말 PBR 허용 차이(정의가 조금 달라 넉넉히)
 
 
@@ -1088,6 +1090,46 @@ def krx_pbr_series(d):
     return out, ext
 
 
+def pbr_steps(d):
+    """거래소 파일 최근 24개월에서 PBR 변화가 지수 변화와 크게 어긋난 달 → ['2026-06: 2.10→1.80(지수 +0.0%)']"""
+    krx, ext = krx_pbr_series(d)
+    ec = (d.get("ecos") or {}).get("close") or {}
+    ms = [m for m in sorted(krx) if m not in ext and ec.get(m)][-25:]
+    out = []
+    for a, b in zip(ms, ms[1:]):
+        if (int(b[:4]) - int(a[:4])) * 12 + int(b[4:]) - int(a[4:]) != 1 or not krx[a]:
+            continue
+        idx = ec[b] / ec[a]
+        if abs(krx[b] / krx[a] / idx - 1) > PBR_STEP:
+            out.append(f"{b[:4]}-{b[4:]}: {krx[a]:.2f}→{krx[b]:.2f}(지수 {(idx - 1) * 100:+.1f}%)")
+    return out
+
+
+def krx_pbr_now(d):
+    """거래소 파일의 가장 최근 날 PBR(그날 종가가 공공데이터포털 일별 또는 ECOS 월말과 같을 때만). 그 뒤 날은 지수 변화로 이음(KRX_EXT_M개월 안)"""
+    k = {day: v for day, v in (d.get("krx") or {}).items() if v.get("pbr") and v.get("close")}
+    if not k:
+        return None
+    dg = d.get("dg_daily") or {} if dg_check(d)["ok"] is not False else {}
+    ec = (d.get("ecos") or {}).get("close") or {}
+    same = lambda a, b: bool(b) and abs(a / b - 1) <= KRX_CLOSE_TOL
+    day = max((x for x, v in k.items() if same(v["close"], (dg.get(x) or {}).get("close")) or same(v["close"], ec.get(x[:4] + x[5:7]))), default=None)
+    if day is None:
+        return None
+    v = k[day]
+    now = max([x for x in dg if x > day], default=None)
+    if not now:
+        lm = max(ec, default="")
+        if lm and (int(lm[:4]) - int(day[:4])) * 12 + int(lm[4:]) - int(day[5:7]) > KRX_EXT_M:
+            return None
+        return {"value": v["pbr"], "asof": day, "formula": "거래소 파일 값 그대로", "base": day}
+    if (int(now[:4]) - int(day[:4])) * 12 + int(now[5:7]) - int(day[5:7]) > KRX_EXT_M:
+        return None
+    c = dg[now]["close"]
+    return {"value": round(v["pbr"] * c / v["close"], 3), "asof": now, "base": day,
+            "formula": f"거래소 {day} PBR {v['pbr']:.2f} × (코스피 {now} {c:,.2f} ÷ {day} {v['close']:,.2f})"}
+
+
 def pbr_series(d):
     """화면에 쓸 PBR 과거 → (값, 출처 문구, 거래소 파일 상태). 우선순위: 거래소 파일(최근까지 이어지고 60개월 이상이며 앱 계산보다 길 때) → 앱 계산"""
     krx, ext = krx_pbr_series(d)
@@ -1101,6 +1143,11 @@ def pbr_series(d):
     gap = b - a + 1 - len(real)
     st = {"months": len(real), "since": f(real[0]), "until": f(real[-1]), "gap": gap, "ext": len(ext), "used": True}
     why = None
+    late = (int(asof[:4]) - int(real[-1][:4])) * 12 + int(asof[4:]) - int(real[-1][4:])
+    if max(krx) < asof and late <= KRX_OLD_M and not gap and len(real) >= max(MIN_HIST, len(eqs)):
+        st["stale"] = f"거래소 파일이 {st['until']}까지뿐 — 새 파일을 넣어야 위치를 냄"      # 낡은 값으로 점수를 내지 않음
+        st["why"] = st["stale"]
+        return {m: krx[m] for m in real}, f"거래소 파일 월말({f(real[0])}~{f(real[-1])})", st
     if max(krx) < asof:
         why = f"{st['until']}까지뿐이라 최근 달과 이어지지 않음 — 그 뒤 기간 파일도 넣으면 씀"
     elif gap:
@@ -1177,7 +1224,7 @@ def pbr_now(d):
     fy = {int(y): v for y, v in (d.get("fg_years") or {}).items()}
     years = [(y, v["pbr"]) for y, v in sorted(fy.items()) if v.get("pbr") is not None]
     ly = max((y for y, v in fy.items() if v.get("pbr") and v.get("equity")), default=None)
-    out = {"years": years, "a": None, "b": None, "base_year": ly}
+    out = {"years": years, "a": None, "b": None, "c": krx_pbr_now(d), "base_year": ly}
     if ly is None:
         return out
     eq, pb = fy[ly]["equity"], fy[ly]["pbr"]
@@ -1209,6 +1256,10 @@ def pbr_now(d):
         out["b"] = {"value": round(pb * close[lm] / dec, 3), "asof": f"{lm[:4]}-{lm[4:]}",
                     "formula": f"{ly}년 말 PBR {pb:.2f} × (코스피 {lm[:4]}-{lm[4:]} {close[lm]:,.2f} ÷ {ly}-12 {dec:,.2f})",
                     "note": "지수 비율만큼 시가총액이 움직였다고 본 근사(신규 상장·증자는 무시)"}
+    out["c"] = krx_pbr_now(d)
+    if out["c"]:
+        out["stale_note"] = (f"참고 값은 {ly}년 말 순자산을 그대로 나눈 것이라 올해 순자산 변화가 빠짐 — 거래소 값과 다르면 거래소 값을 볼 것")
+        return out
     out["stale_note"] = f"분모는 {ly}년 말 순자산 — 해가 지날수록 실제보다 조금 높게 나옴(올해 이익만큼 순자산이 늘기 때문)"
     return out
 
@@ -1331,12 +1382,15 @@ def summary(d=None, now=None):
         hist = [v for m, v in ser.items() if m <= cur_m]
         h10 = [v for m, v in ser.items() if m <= cur_m and m > f"{int(cur_m[:4]) - 10}{cur_m[4:]}"]
         p_all, p_10 = position(hist, x), position(h10, x)
+        old_pbr = (krx_st or {}).get("stale") if key == "pbr" else None
+        if old_pbr:
+            p_all = p_10 = None
         score = None if p_all is None else (p_all if hot_high else round(100 - p_all, 1))
         first = min(ser)
         rows.append({"key": key, "name": name, "axis": axis, "value": x, "unit": unit, "src": src,
                      "asof": f"{cur_m[:4]}-{cur_m[4:]}", "pos_all": p_all, "pos_10y": p_10, "score": score,
                      "hot_high": hot_high, "n": len(hist), "since": f"{first[:4]}-{first[4:]}",
-                     "why": None if p_all is not None else f"과거 {len(hist)}개월뿐(60개월 미만) — 위치를 내지 않음",
+                     "why": None if p_all is not None else old_pbr or f"과거 {len(hist)}개월뿐(60개월 미만) — 위치를 내지 않음",
                      "stale": cur_m < asof})
         if score is not None:
             axes.setdefault(axis, []).append(score)
@@ -1361,6 +1415,9 @@ def summary(d=None, now=None):
     steps = per_steps(e)
     if steps:
         notes.append("PER 계단(지수는 거의 그대로인데 PER만 크게 바뀐 달 — 이익 기준 교체로 보임): " + " · ".join(steps))
+    psteps = pbr_steps(d) if (krx_st or {}).get("used") else []
+    if psteps:
+        notes.append("PBR 계단(지수 변화로 설명되지 않게 PBR이 바뀐 달 — 거래소의 순자산 기준 교체로 보임): " + " · ".join(psteps))
     if len(ax) < 3:
         notes.append(f"축 {len(ax)}개로만 판정(빠진 축: {', '.join(k for k in ('가치', '가격', '열기') if k not in ax)})")
     eps = episodes(e, S, asof)
@@ -1394,7 +1451,9 @@ def prompt_lines(d=None):
         parts = [f"{t[k]['label']} {t[k]['value']:+.1f}%" + (f"({t[k]['zone']})" if t[k].get("zone") else "") for k in ("dd5y", "ret12") if t.get(k)]
         L.append(f"- 오늘 기준({t['day']} 종가 {t['close']:,.2f}, 공공데이터포털 일별·계산): " + " · ".join(parts))
     p = s["pbr"]
-    if p.get("b") or p.get("a"):
+    if p.get("c"):
+        L.append(f"- 지금 PBR(한국거래소): {p['c']['value']:.2f}배({p['c']['asof']} · {p['c']['formula']})")
+    elif p.get("b") or p.get("a"):
         L.append("- 지금 PBR(계산): " + " / ".join(f"{x['value']:.2f}배({x['asof']})" for x in (p.get("b"), p.get("a")) if x))
     L += [f"- {n}" for n in s["notes"] if n.startswith("PER 계단")]
     L.append("- 이 절은 시장 배경 참고용. 회사 판정·적정가 계산에 쓰지 말 것.")
