@@ -24,6 +24,7 @@ import io
 import json
 import os
 import re
+import threading
 import urllib.parse
 import urllib.request
 
@@ -45,7 +46,12 @@ SERIES = {   # 이름 → (통계표, 항목 경로, 시작 월, 설명)
 MIN_HIST = 60          # 자국 위치를 내는 최소 월 수
 HOT, COLD = 80, 20
 RETRY_H = 2            # 받기 실패 뒤 다시 시도까지(시간)
+KRX_CLOSE_TOL = 0.001  # 거래소 파일 월말 종가 vs ECOS 월말 종가(같은 거래소 값이라 사실상 같아야 함)
+KRX_EXT_M = 12         # 거래소 파일 마지막 달 뒤로 지수 변화로 이어 계산하는 최대 달 수(순자산 갱신 전까지만)
 FG_TOL = 0.20          # 거래소 파일 연말 PBR vs FnGuide 연말 PBR 허용 차이(정의가 조금 달라 넉넉히)
+
+
+_MK_LOCK = threading.RLock()
 
 
 def path():
@@ -163,6 +169,11 @@ def parse_fg_snapshot(text):
 
 
 def refresh(conn=None, force=False, now=None):
+    with _MK_LOCK:                 # 받는 중에 거래소 파일을 넣으면 서로 덮어쓰지 않게 차례로
+        return _refresh(conn, force, now)
+
+
+def _refresh(conn=None, force=False, now=None):
     """하루 한 번 ECOS·FnGuide를 다시 받아 market.json 에 저장. 반환: {'ecos': 결과, 'fnguide': 결과}"""
     from . import db, rates
     now = now or dt.datetime.now()
@@ -955,6 +966,8 @@ def _decode(raw):
 
 def parse_krx_csv(raw):
     """→ {YYYY-MM-DD: {'per','pbr','dy'}}. 머리글에 PBR이 있는 줄을 찾고, 날짜 칸은 '일자' 또는 날짜 모양"""
+    if isinstance(raw, bytes) and raw[:2] in (b"PK", b"\xd0\xcf"):
+        raise ValueError("엑셀 파일임 — 거래소 화면의 내려받기에서 CSV를 골라 다시 받아야 함")
     text = _decode(raw) if isinstance(raw, bytes) else raw
     rows = list(csv.reader(io.StringIO(text)))
     hi = next((i for i, r in enumerate(rows) if any(c.strip().upper() == "PBR" for c in r)), None)
@@ -962,7 +975,7 @@ def parse_krx_csv(raw):
         raise ValueError("파일에 'PBR' 칸이 없음 — 지수 PER/PBR/배당수익률 화면에서 받은 CSV인지 확인")
     head = [c.strip() for c in rows[hi]]
     col = lambda *names: next((i for i, c in enumerate(head) if c.replace(" ", "") in names), None)
-    ci, cpbr, cper, cdy = col("일자", "날짜", "기준일"), col("PBR"), col("PER"), col("배당수익률")
+    ci, cpbr, cper, cdy, ccl = col("일자", "날짜", "기준일"), col("PBR"), col("PER"), col("배당수익률"), col("종가")
     out = {}
     for r in rows[hi + 1:]:
         if not r:
@@ -976,12 +989,19 @@ def parse_krx_csv(raw):
         if g(cpbr) is None:
             continue
         out[day] = {"pbr": g(cpbr), "per": g(cper), "dy": g(cdy)}
+        if g(ccl) is not None:
+            out[day]["close"] = g(ccl)
     if not out:
         raise ValueError("PBR 값이 있는 날짜 줄을 하나도 못 읽음")
     return out
 
 
 def import_krx(raw, filename="", d=None, now=None):
+    with _MK_LOCK:
+        return _import_krx(raw, filename, d, now)
+
+
+def _import_krx(raw, filename="", d=None, now=None):
     """거래소 CSV → 검산 후 market.json 'krx' 에 합침. 반환: {'ok', 'n', 'months', 'check', 'why'}"""
     d = load() if d is None else d
     try:
@@ -1003,10 +1023,29 @@ def import_krx(raw, filename="", d=None, now=None):
     if bad:
         return {"ok": False, "check": checks,
                 "why": f"연말 PBR이 FnGuide 코스피 값과 {int(FG_TOL * 100)}% 넘게 다름({', '.join(map(str, bad))}년) — 코스피 파일이 아니거나 다른 지수일 수 있어 넣지 않음"}
+    # ECOS 월말 종가와 대조(2026-12-23): FnGuide가 없는 2020년 이전 파일도 코스피가 맞는지 확인. 파일의 마지막 달은 도중일 수 있어 뺌
+    ec = (d.get("ecos") or {}).get("close") or {}
+    fm = _monthly(rows)
+    full = [m for m in sorted(fm)[:-1] if fm[m].get("close") and ec.get(m)]
+    lm = max(fm)
+    if fm[lm].get("close") and ec.get(lm) and abs(fm[lm]["close"] / ec[lm] - 1) <= KRX_CLOSE_TOL:
+        full.append(lm)
+    off = [m for m in full if abs(fm[m]["close"] / ec[m] - 1) > KRX_CLOSE_TOL]
+    if off:
+        return {"ok": False, "check": checks,
+                "why": f"월말 종가가 ECOS 코스피와 다름({len(off)}/{len(full)}개월, 예: {off[0][:4]}-{off[0][4:]} 파일 {fm[off[0]]['close']:,.2f} / ECOS {ec[off[0]]:,.2f}) — 코스피 파일이 아닐 수 있어 넣지 않음"}
+    if full:
+        checks.append(f"월말 종가 {len(full)}개월 ECOS와 맞음({full[0][:4]}-{full[0][4:]}~{full[-1][:4]}-{full[-1][4:]})")
+    if not checks:
+        return {"ok": False, "why": "코스피 파일이 맞는지 대조할 값이 없음(ECOS 월말 종가·FnGuide 연말 PBR과 겹치는 달이 없음) — 넣지 않음"}
     k = d.setdefault("krx", {})
     k.update(rows)
+    keep = {}
+    for day in sorted(k):                      # 월말만 씀 → 달마다 가장 늦은 날 하나만 보관
+        keep[day[:7]] = day
+    k = d["krx"] = {day: k[day] for day in keep.values()}
     d["krx_meta"] = {"file": os.path.basename(filename or "")[:120], "at": (now or dt.datetime.now()).isoformat(" ", "seconds"),
-                     "check": checks or ["겹치는 연말이 없어 FnGuide와 대조하지 못함 — 출처 확인 필요"], "checked": bool(checks)}
+                     "check": checks, "checked": True}
     save(d)
     return {"ok": True, "n": len(rows), "months": len(_monthly(k)), "check": d["krx_meta"]["check"]}
 
@@ -1018,6 +1057,64 @@ def _monthly(daily):
     for day in sorted(daily):
         out[day[:4] + day[5:7]] = daily[day]
     return out
+
+
+EQ_SRC = "계산: ECOS 월말 시가총액 ÷ 코스피 상장사 지배주주 자본 합계(DART 사업보고서, 연결 없으면 별도 · 상장 목록: 공공데이터포털 KRX상장종목정보)"
+
+
+def krx_pbr_series(d):
+    """거래소 파일 월말 PBR → ({YYYYMM: 값}, 이어 계산한 달 목록). 종가가 있으면 ECOS 월말 종가와 같은 달만(달 도중 값 제외).
+    마지막 달 뒤는 그 PBR × 코스피 변화(순자산은 그대로 둔 계산)로 최대 KRX_EXT_M개월"""
+    ec = (d.get("ecos") or {}).get("close") or {}
+    mon = _monthly(d.get("krx") or {})
+    last = max(mon, default=None)
+    out = {}
+    for m, v in mon.items():
+        if v.get("pbr") is None:
+            continue
+        if v.get("close"):
+            if ec.get(m) and abs(v["close"] / ec[m] - 1) <= KRX_CLOSE_TOL:
+                out[m] = v["pbr"]
+        elif m < last or v.get("src"):
+            out[m] = v["pbr"]
+    ext = []
+    if out:
+        lm = max(out)
+        for m in sorted(x for x in ec if x > lm):
+            if not ec.get(lm) or (int(m[:4]) - int(lm[:4])) * 12 + int(m[4:]) - int(lm[4:]) > KRX_EXT_M:
+                break
+            out[m] = round(out[lm] * ec[m] / ec[lm], 3)
+            ext.append(m)
+    return out, ext
+
+
+def pbr_series(d):
+    """화면에 쓸 PBR 과거 → (값, 출처 문구, 거래소 파일 상태). 우선순위: 거래소 파일(최근까지 이어지고 60개월 이상이며 앱 계산보다 길 때) → 앱 계산"""
+    krx, ext = krx_pbr_series(d)
+    eqs = eq_pbr_series(d)
+    if not krx:
+        return eqs, EQ_SRC if eqs else None, None
+    asof = max((d.get("ecos") or {}).get("close") or krx)
+    real = sorted(set(krx) - set(ext))
+    f = lambda m: f"{m[:4]}-{m[4:]}"
+    a, b = int(real[0][:4]) * 12 + int(real[0][4:]), int(real[-1][:4]) * 12 + int(real[-1][4:])
+    gap = b - a + 1 - len(real)
+    st = {"months": len(real), "since": f(real[0]), "until": f(real[-1]), "gap": gap, "ext": len(ext), "used": True}
+    why = None
+    if max(krx) < asof:
+        why = f"{st['until']}까지뿐이라 최근 달과 이어지지 않음 — 그 뒤 기간 파일도 넣으면 씀"
+    elif gap:
+        why = f"중간에 빈 달 {gap}개 — 빠진 기간 파일도 넣으면 씀"
+    elif len(krx) < max(MIN_HIST, len(eqs)):
+        why = f"{len(krx)}개월로 짧음 — 더 앞 기간 파일을 넣으면 씀"
+    if why and eqs:
+        st.update(used=False, why=why)
+        return eqs, EQ_SRC, st
+    st["why"] = why
+    src = f"거래소 파일 월말({f(real[0])}~{f(real[-1])})"
+    if ext:
+        src += f" · {f(ext[0])}부터는 계산: {f(real[-1])} PBR × 코스피 변화(순자산 갱신 전까지, 최대 {KRX_EXT_M}개월)"
+    return krx, src, st
 
 
 def position(hist, x):
@@ -1217,16 +1314,12 @@ def summary(d=None, now=None):
         return {"ok": False, "why": d.get("ecos_note") or "아직 코스피 월 자료(ECOS)를 받지 못함", "pbr": pbr_now(d),
                 "fg_note": d.get("fg_note"), "krx_meta": d.get("krx_meta"), "krx_api": _krx_status(d), "datagokr": _dg_status(d)}
     S = _derived(e)
-    krxm = _monthly(d.get("krx") or {})
-    S["pbr"] = {m: v["pbr"] for m, v in krxm.items() if v.get("pbr") is not None}
-    eqs = eq_pbr_series(d)
-    if eqs:                       # 우선순위: 공공데이터포털 자본 합계(검산 통과) → 거래소 파일
-        S["pbr"] = eqs
+    S["pbr"], pbr_src, krx_st = pbr_series(d)
     asof = max(e["close"])
     rows, axes = [], {}
     for key, name, axis, hot_high, unit, src in IND:
-        if key == "pbr" and eqs:
-            src = "계산: ECOS 월말 시가총액 ÷ 코스피 상장사 지배주주 자본 합계(DART 사업보고서, 연결 없으면 별도 · 상장 목록: 공공데이터포털 KRX상장종목정보)"
+        if key == "pbr" and pbr_src:
+            src = pbr_src
         ser = S.get(key) or {}
         cur_m = max((m for m in ser if m <= asof), default=None)
         if cur_m is None:
@@ -1277,7 +1370,7 @@ def summary(d=None, now=None):
                          and abs(x["vals"][k] - eps[-1]["vals"][k]) <= w) for k, _, _, w in RULER}
     return {"ok": True, "market": "코스피", "asof": f"{asof[:4]}-{asof[4:]}", "verdict": verdict, "axes": ax,
             "headline": headline(rs, asof), "rulers": rs, "episodes": eps,
-            "rows": rows, "notes": notes, "pbr": pbr_now(d), "ecos_at": d.get("ecos_at"), "fg_at": d.get("fg_at"),
+            "rows": rows, "notes": notes, "krx_file": krx_st, "pbr": pbr_now(d), "ecos_at": d.get("ecos_at"), "fg_at": d.get("fg_at"),
             "ecos_note": d.get("ecos_note"), "fg_note": d.get("fg_note"), "krx_meta": d.get("krx_meta"),
             "krx_api": _krx_status(d), "datagokr": _dg_status(d), "today": today_view(d, S, rs), "eq": _eq_status(d),
             "rule": f"축 점수 = 지표 '자국 위치'(뜨거운 쪽 100)의 평균 · {HOT} 이상 축 2개 이상 과열 · {COLD} 이하 축 2개 이상 냉각 · "

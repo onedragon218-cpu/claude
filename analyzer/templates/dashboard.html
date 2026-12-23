@@ -3004,10 +3004,11 @@ function renderMarket(M){
   const stLine = stLine0.replace(/<\/div>$/, dgSeg + '</div>');
   const pbrBlock = `<div style="margin-top:8px"><b>PBR</b> — 연말(FnGuide, 보통주 시가총액 ÷ 지배 순자산): ${(P.years||[]).map(([y,v])=>`${y} ${f2(v)}`).join(' · ')||'<span class="muted">미수집</span>'}` +
     (pbrTxt?`<br>지금(계산): ${pbrTxt}`:'') + (P.stale_note?`<div class="muted" style="font-size:12px">${esc(P.stale_note)}</div>`:'') + ((KAs.fields||[]).length?`<div class="muted" style="font-size:12px">한국거래소 Open API 받은 항목: ${esc(KAs.fields.join(', '))}${KAs.day?` · 최근 ${esc(KAs.day)}`:''}</div>`:'') + `</div>`;
-  const km = M.krx_meta;
+  const km = M.krx_meta, KF = M.krx_file;
   const tools = `<div style="margin-top:8px"><button id="mkt-ref" title="ECOS·FnGuide에서 지금 다시 받습니다">지금 다시 받기</button> ` +
-    `<label style="display:inline-flex;flex-direction:row;gap:6px;align-items:center"><button id="mkt-impbtn" title="한국거래소 정보데이터시스템에서 직접 로그인해 내려받은 코스피 'PER/PBR/배당수익률' CSV를 넣습니다(PBR 과거 위치용)">거래소 파일 가져오기</button><input type="file" id="mkt-file" accept=".csv,text/csv" style="display:none"></label> ` +
-    `<span class="muted" id="mkt-msg"></span>` +
+    `<label style="display:inline-flex;flex-direction:row;gap:6px;align-items:center"><button id="mkt-impbtn" title="한국거래소 정보데이터시스템에서 직접 로그인해 내려받은 코스피 'PER/PBR/배당수익률' CSV를 넣습니다(PBR 과거 위치용)">거래소 파일 가져오기</button><input type="file" id="mkt-file" accept=".csv,text/csv" multiple style="display:none"></label> ` +
+    `<span class="muted" id="mkt-msg">${esc(window.MKT_IMP||'')}</span>` +
+    (KF?`<div class="muted" style="font-size:12px">거래소 파일 PBR: 월말 ${KF.months}개월(${esc(KF.since)}~${esc(KF.until)}) · ${KF.used?'<b style="color:var(--good)">비교 기간에 쓰는 중</b>':'<b style="color:var(--warn)">아직 쓰지 않음</b>'}${KF.why?' — '+esc(KF.why):''}</div>`:'') +
     (km?`<div class="muted" style="font-size:12px">거래소 파일: ${esc(km.file||'')} · ${esc(km.at||'')} · 검산 ${esc((km.check||[]).join(' / '))}</div>`:'') + `</div>`;
   if (!M.ok){
     el.innerHTML = `<details class="warnbox" style="margin:0"><summary style="cursor:pointer"><b>시장 온도</b> · 코스피 — <span class="muted">${esc(M.why||'자료 없음')}</span></summary>${stLine}${pbrBlock}${M.fg_note?`<div class="muted">FnGuide: ${esc(M.fg_note)}</div>`:''}${tools}</details>`;
@@ -3089,11 +3090,13 @@ document.addEventListener('click', async e => {
     $('#mkt-msg').textContent = Object.entries(j.result||{}).map(([k,v])=>`${k}: ${v}`).join(' · ') || '오늘 이미 받음'; setTimeout(loadMarket, 1500); }
   catch(err){ $('#mkt-msg').textContent = '실패: ' + err.message; b.disabled = false; } });
 document.addEventListener('change', async e => { if (e.target.id !== 'mkt-file' || !e.target.files.length) return;
-  const f = e.target.files[0]; $('#mkt-msg').textContent = '가져오는 중…';
-  try { const r = await fetch('/api/market/import?name=' + encodeURIComponent(f.name), {method:'POST', body: await f.arrayBuffer()});
-    const j = await r.json(); if (j.error) throw new Error(j.error); const R = j.result||{};
-    $('#mkt-msg').textContent = R.ok ? `넣음: ${R.n}일 · ${R.months}개월 · ${(R.check||[]).join(' / ')}` : `넣지 않음: ${R.why||''} ${(R.check||[]).join(' / ')}`;
-    if (R.ok) setTimeout(loadMarket, 1500); }
+  const fs = [...e.target.files], out = []; let ok = 0;      // 여러 파일을 한 번에 골라도 하나씩 차례로
+  try { for (const f of fs){ $('#mkt-msg').textContent = `가져오는 중… ${out.length+1}/${fs.length}`;
+      const r = await fetch('/api/market/import?name=' + encodeURIComponent(f.name), {method:'POST', body: await f.arrayBuffer()});
+      const j = await r.json(); if (j.error) throw new Error(j.error); const R = j.result||{}; if (R.ok) ok++;
+      out.push(`${f.name} — ` + (R.ok ? `넣음: ${R.n}일(모두 ${R.months}개월) · ${(R.check||[]).join(' / ')}` : `넣지 않음: ${R.why||''} ${(R.check||[]).join(' / ')}`)); }
+    window.MKT_IMP = out.join(' ‖ '); $('#mkt-msg').textContent = window.MKT_IMP;
+    e.target.value = ''; if (ok) setTimeout(loadMarket, 1500); }
   catch(err){ $('#mkt-msg').textContent = '실패: ' + err.message; } });
 function renderSources(){
   const S = D.sources; if (!S || S.error){ return; }

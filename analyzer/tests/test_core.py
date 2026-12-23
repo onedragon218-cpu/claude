@@ -1448,6 +1448,9 @@ class T(unittest.TestCase):
             # 거래소 파일(cp949): 연말 PBR이 FnGuide와 맞으면 넣고, 코스닥처럼 다르면 거부
             csv_ok = '"일자","종가","PER","선행 PER","PBR","배당수익률"\n"2025/12/30","4,214.17","17.56","-","1.31","1.30"\n"2024/12/30","2,399.49","12.66","-","0.83","2.06"\n'
             res = market.import_krx(csv_ok.encode("cp949"), "kospi.csv", d=d)
+            self.assertFalse(res["ok"]); self.assertIn("ECOS", res["why"])     # 시험용 ECOS 종가와 달라 거부
+            d["ecos"]["close"]["202412"] = 2399.49
+            res = market.import_krx(csv_ok.encode("cp949"), "kospi.csv", d=d)
             self.assertTrue(res["ok"], res)
             self.assertEqual(res["months"], 2)
             bad = csv_ok.replace('"1.31"', '"3.10"')
@@ -1455,6 +1458,50 @@ class T(unittest.TestCase):
             self.assertFalse(res["ok"])
             self.assertIn("2025", res["why"])
             self.assertFalse(market.import_krx(b"a,b\n1,2\n", "x.csv", d=d)["ok"])
+        finally:
+            config.DATA_DIR = old
+
+    def test_market_krx_file_long_pbr(self):
+        """거래소 파일 우선(2026-12-23): ECOS 월말 종가 대조·나눠 넣기·빈 달·달 도중·이어 계산·짧으면 앱 계산"""
+        from unittest import mock
+        from analyzer import market
+        old = config.DATA_DIR
+        config.DATA_DIR = tempfile.mkdtemp()
+        try:
+            ms = [f"{y}{m:02d}" for y in range(2004, 2027) for m in range(1, 13)][:274]        # 2004-01~2026-10
+            self.assertEqual(ms[-1], "202610")
+            close = {m: 1000.0 + i for i, m in enumerate(ms)}
+            d = {"ecos": {"per": {m: 10.0 for m in ms}, "close": close}, "fg_years": {}}
+            def f(a, b, extra="", scale=1.0):
+                L = ["일자,종가,대비,등락률,PER,선행 PER,PBR,배당수익률"]
+                for i, m in enumerate(ms):
+                    if a <= m <= b:
+                        L += [f'{m[:4]}/{m[4:]}/15,1.00,0,0,10,-,9.99,1', f'{m[:4]}/{m[4:]}/28,"{close[m] * scale:,.2f}",0,0,10,-,{1 + i / 1000:.3f},1']
+                return ("\n".join(L) + extra).encode("cp949")
+            row = lambda: next(r for r in market.summary(d)["rows"] if r["key"] == "pbr")
+            eq = {m: 1.5 for m in ms[-59:]}
+            with mock.patch.object(market, "eq_pbr_series", return_value=eq):
+                self.assertEqual(row()["n"], 59)
+                r = market.import_krx(f("200401", "201212"), "a.csv", d=d)
+                self.assertTrue(r["ok"], r); self.assertIn("108개월 ECOS와 맞음", r["check"][0])     # FnGuide 없이도 대조됨
+                st = market.summary(d)["krx_file"]
+                self.assertFalse(st["used"]); self.assertIn("이어지지 않음", st["why"]); self.assertEqual(row()["n"], 59)
+                self.assertTrue(market.import_krx(f("201402", "202607", "\n2026/08/05,5.00,0,0,10,-,8.88,1"), "c.csv", d=d)["ok"])   # 마지막 달 도중
+                st = market.summary(d)["krx_file"]
+                self.assertFalse(st["used"]); self.assertEqual(st["gap"], 13)                       # 2013-01~2014-01 빠짐
+                self.assertTrue(market.import_krx(f("201301", "201401"), "b.csv", d=d)["ok"])
+                st, r = market.summary(d)["krx_file"], row()
+                self.assertTrue(st["used"]); self.assertEqual((st["months"], st["until"], st["ext"]), (271, "2026-07", 3))
+                self.assertEqual((r["n"], r["since"], r["asof"]), (274, "2004-01", "2026-10"))
+                self.assertEqual(r["value"], round(1.270 * close["202610"] / close["202607"], 3))    # 도중 값 8.88은 쓰지 않음
+                self.assertIn("2026-08부터는 계산", r["src"]); self.assertIsNotNone(r["pos_all"])
+                self.assertEqual(len(d["krx"]), 272)                                                  # 달마다 하루만 보관
+                bad = market.import_krx(f("201001", "201212", scale=0.5), "kosdaq.csv", d=d)
+                self.assertFalse(bad["ok"]); self.assertEqual(row()["n"], 274)
+            self.assertIn("엑셀", market.import_krx(b"PK\x03\x04", "x.xlsx", d=d)["why"])
+            for i in range(1, 14):                                                                   # 12개월 넘게는 잇지 않음
+                y, m = divmod(2026 * 12 + 9 + i, 12); d["ecos"]["close"][f"{y}{m + 1:02d}"] = 2000.0
+            self.assertEqual(max(market.krx_pbr_series(d)[0]), "202707")
         finally:
             config.DATA_DIR = old
 
