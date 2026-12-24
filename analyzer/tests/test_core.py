@@ -3061,6 +3061,87 @@ class T(unittest.TestCase):
             self.assertEqual(sorted(done), ["111111", "222222", "333333", "444444"])   # 차례를 넘겨준 뒤에도 이어서 끝까지
             self.assertIsNone(collectlock.status())
 
+    def test_source_market_judged_per_source(self):
+        """시장 온도 경보(2026-12-24): 네 출처를 합쳐 세지 않고 따로 판정, 문제인 출처 이름을 적음"""
+        import datetime as dtm
+        from analyzer import sourcehealth as SH
+        now = dtm.datetime(2026, 12, 24, 23, 50)
+        def run(recs):
+            with tempfile.TemporaryDirectory() as d:
+                conn = db.connect(os.path.join(d, "t.db"))
+                for src, h, ok in recs:
+                    conn.execute("INSERT INTO fetch_log(source,key,fetched_at,ok,note) VALUES (?,?,?,?,?)",
+                                 (src, "KOSPI", (now - dtm.timedelta(hours=h)).strftime("%Y-%m-%d %H:%M:%S"), ok, None if ok else "실패: DgError: 접속 실패: TimeoutError"))
+                conn.commit()
+                r = next(x for x in SH.status(conn, now)["rows"] if x["name"] == SH.MARKET)
+                conn.close()
+                return r
+        E, F, G, K = "market_ecos", "market_fg", "market_dg", "market_krxapi"
+        base = [(E, 14, 1), (F, 14, 1), (F, 13, 1)]
+        r = run(base + [(G, 14, 1), (K, 14, 1)] + [(G, h, 0) for h in (9, 7, 5, 3)] + [(K, h, 0) for h in (7, 5, 3)])
+        self.assertEqual((r["ok1"], r["n1"]), (5, 12))                       # 사용자 화면과 같은 5/12
+        self.assertIsNone(r["alarm"])
+        self.assertEqual({p["src"]: p["state"] for p in r["parts"]}, {E: "ok", F: "ok", G: "failing", K: "failing"})
+        self.assertTrue(all(p["alt"] is None for p in r["parts"]))            # 둘 다 실패 중이면 '대신 받는 중'이라고 하지 않음
+        r = run(base + [(G, h, 0) for h in (9, 7, 5)] + [(K, 6, 1)])         # 거래소가 대신 받음
+        self.assertIsNone(r["alarm"]); self.assertEqual(next(p for p in r["parts"] if p["src"] == G)["alt"], "거래소 Open API(예비)")
+        r = run(base + [(G, h, 0) for h in (9, 7, 5)] + [(K, h, 0) for h in (9, 7, 5)])   # 둘 다 막힘 → 경보
+        self.assertIn("공공데이터포털 최근 24시간 3번 모두 실패", r["alarm"]); self.assertIn("공공데이터포털: ", r["last_fail"])
+        r = run([(E, h, 0) for h in (6, 4, 2)] + [(F, h, 1) for h in range(1, 9)])        # 예전엔 묻히던 한 곳 고장
+        self.assertIn("한국은행 ECOS", r["alarm"]); self.assertNotIn("FnGuide", r["alarm"])
+        self.assertTrue(any(x.startswith("한국은행 ECOS: ") for x in r["diag"]))
+
+    def test_market_datagokr_retry_and_krx_auth_once_a_day(self):
+        import datetime as dt, urllib.error
+        from unittest import mock
+        from analyzer import market
+        n = {"dg": 0, "krx": 0}
+        class R:
+            def read(s): return b'{"response":{"header":{"resultCode":"00"},"body":{"totalCount":0}}}'
+            def __enter__(s): return s
+            def __exit__(s, *a): return False
+        def flaky(req, timeout=0):
+            n["dg"] += 1
+            if n["dg"] == 1:
+                raise TimeoutError("read")
+            return R()
+        with mock.patch.object(market.urllib.request, "urlopen", flaky), mock.patch.object(market.time, "sleep"):
+            self.assertEqual(market._dg_get("k", "https://x", {}), ([], 0))
+        self.assertEqual(n["dg"], 2)
+        def dead(req, timeout=0):
+            raise TimeoutError("read")
+        with mock.patch.object(market.urllib.request, "urlopen", dead), mock.patch.object(market.time, "sleep"):
+            with self.assertRaises(market.DgError) as cm:
+                market._dg_get("SECRET", "https://x", {})
+        self.assertIn("TimeoutError", str(cm.exception)); self.assertNotIn("SECRET", str(cm.exception))
+        def e401(req, timeout=0):
+            n["dg"] += 1
+            raise urllib.error.HTTPError("https://x", 401, "x", {}, None)
+        n["dg"] = 0
+        with mock.patch.object(market.urllib.request, "urlopen", e401):
+            self.assertRaises(market.DgError, market._dg_get, "k", "https://x", {})
+        self.assertEqual(n["dg"], 1)                                         # HTTP 오류는 다시 부르지 않음
+        old = config.DATA_DIR
+        config.DATA_DIR = tempfile.mkdtemp()
+        try:
+            def auth(key, day):
+                n["krx"] += 1
+                raise market.KrxApiError("인증 실패(401)")
+            with mock.patch.object(market, "krx_api_key", lambda: "k"), mock.patch.object(market, "datagokr_key", lambda: None), \
+                    mock.patch.object(market, "krx_api_day", auth), mock.patch.object(market, "eq_start", lambda *a: None):
+                def go(day, h, force=False):
+                    d = market.load()
+                    if not force:
+                        d.update(ecos_at=f"{day} 00:00:00", fg_at=f"{day} 00:00:00", ecos_keys=sorted(market.SERIES), ecos={k: {} for k in market.SERIES})
+                    market.save(d)
+                    market.refresh(None, now=dt.datetime.fromisoformat(f"{day} {h:02d}:00:00"))
+                go("2026-12-24", 9); go("2026-12-24", 12); go("2026-12-24", 20)
+                self.assertEqual(n["krx"], 1)
+                go("2026-12-25", 9)
+                self.assertEqual(n["krx"], 2)
+        finally:
+            config.DATA_DIR = old
+
     def test_source_health_alarms(self):
         import datetime as dtm
         from analyzer import sourcehealth

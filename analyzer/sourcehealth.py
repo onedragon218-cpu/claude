@@ -4,6 +4,7 @@
 - 시험 수집(카나리아): 하루 한 번 삼성전자(005930)로 출처마다 받아 보기 — 늘 자료가 있는 회사라 실패하면 '출처 형식이 바뀌었거나 막힘'.
   (FnGuide가 개편돼 모든 회사에서 고장 났는데 WiseReport가 먼저 성공해 드러나지 않았던 일을 막기 위함)
 - 경보: 시험 수집 실패, 또는 24시간 안에 시도 3번 이상인데 성공 0, 또는 시도 5번 이상인데 성공률 50% 미만.
+  서로 다른 출처를 묶은 줄(시장 온도)은 출처마다 따로 판정하고, 문제인 출처 이름을 적음(2026-12-24).
   인터넷 자체가 끊긴 경우(모든 출처가 동시에 실패)는 '인터넷 연결 확인'으로 따로 안내.
 """
 import datetime as dt
@@ -24,6 +25,11 @@ SOURCES = [
     ("기업개요(WiseReport·DART)", [("profile_wr", None), ("profile_dart", None)]),
     ("시장 온도(ECOS·FnGuide·거래소·공공데이터포털)", [("market_ecos", None), ("market_fg", None), ("market_krxapi", None), ("market_dg", None)]),
 ]
+# 서로 다른 출처를 한 줄로 묶은 것: 시도를 합쳐 세면 한 곳의 재시도 실패가 전체 고장처럼 보이고, 거꾸로 한 곳의 고장이 묻힘
+# → 출처마다 따로 판정(2026-12-24). alt = 같은 자료를 대신 줄 수 있는 출처(그쪽이 24시간 안에 성공했으면 경보 안 함)
+MARKET = "시장 온도(ECOS·FnGuide·거래소·공공데이터포털)"
+PARTS = {MARKET: [("market_ecos", "한국은행 ECOS", None), ("market_fg", "FnGuide", None),
+                  ("market_dg", "공공데이터포털", "market_krxapi"), ("market_krxapi", "거래소 Open API(예비)", "market_dg")]}
 # 실패로 세지 않을 메모(자료가 원래 없는 경우)
 NOT_FAIL = re.compile(r"없음|아직|미공시|추정치|해당 없|공시 전|재무제표가 없는|오늘은|파일이 존재하지 않|조회된 데이타가 없|<status>01[34]</status>|HTTP 429|일시 차단")
 THROTTLED = re.compile(r"HTTP 429|일시 차단")
@@ -116,6 +122,29 @@ def diagnose(recs, now):
     return out
 
 
+def _parts(name, recs, d1, now):
+    """묶음 출처를 하나씩 판정 → [{label, n1, ok1, last_ok, state, alarm, note, diag}]. 기록이 없는 출처는 뺌.
+    down = 24시간 안에 3번 이상 시도했는데 성공 없음, failing = 마지막 시도가 실패(24시간 안 성공이 있거나 시도가 적음)"""
+    by = {src: sorted((r for r in recs if r["src"] == src), key=lambda r: r["fetched_at"]) for src, _, _ in PARTS[name]}
+    fresh = {src: any(r["ok"] and r["fetched_at"] >= d1 for r in rs) for src, rs in by.items()}
+    lab = {src: label for src, label, _ in PARTS[name]}
+    out = []
+    for src, label, alt in PARTS[name]:
+        rs = by[src]
+        if not rs:
+            continue
+        r1 = [r for r in rs if r["fetched_at"] >= d1]
+        f1 = sum(1 for r in r1 if _is_fail(r))
+        state = "ok" if not r1 or not _is_fail(r1[-1]) else ("down" if f1 >= 3 and f1 == len(r1) else "failing")
+        # 대신 받는 중 = 그 출처의 마지막 시도가 성공. 경보를 미루는 조건은 24시간 안 성공(자료가 하루 안쪽)
+        by_alt = lab[alt] if state != "ok" and alt and fresh.get(alt) and by[alt][-1]["ok"] else None
+        out.append({"src": src, "label": label, "n1": len(r1), "ok1": len(r1) - f1, "state": state, "alt": by_alt,
+                    "last_ok": max((r["fetched_at"] for r in rs if not _is_fail(r)), default=None),
+                    "note": str(r1[-1]["note"] or "")[:160] if state != "ok" else None,
+                    "alarm": state == "down" and not (alt and fresh.get(alt)), "diag": diagnose(rs, now)})
+    return out
+
+
 def status(conn, now=None):
     """출처별 상태. 반환: {'rows': [...], 'alarms': [...], 'offline': bool}"""
     now = now or dt.datetime.now()
@@ -139,6 +168,9 @@ def status(conn, now=None):
                "rate7": round(ok7 / len(recs) * 100) if recs else None, "last_ok": last_ok,
                "last_fail": last_fail["note"][:160] if last_fail and last_fail.get("note") else None,
                "canary": None if not can else {"ok": bool(can["ok"]), "at": can["fetched_at"], "note": can["note"]}}
+        parts_v = _parts(name, recs, d1, now) if name in PARTS else None
+        if parts_v is not None:
+            row["parts"] = [{k: v for k, v in p.items() if k != "diag"} for p in parts_v]
         why = None
         thr = [r for r in recs if not r["ok"] and THROTTLED.search(str(r["note"] or ""))]
         can_thr = bool(can and not can["ok"] and THROTTLED.search(str(can["note"] or "")))
@@ -151,12 +183,17 @@ def status(conn, now=None):
             why = None                              # 일시 차단: 고장 아님 → 경보 대신 '출처 상태'에 표시만
         elif can and not can["ok"] and can["fetched_at"] >= d1:
             why = f"시험 수집(삼성전자) 실패 — {can['note'] or ''}"[:200]
+        elif parts_v is not None:
+            down = [p for p in parts_v if p["alarm"]]
+            if down:
+                why = " · ".join(f"{p['label']} 최근 24시간 {p['n1']}번 모두 실패" for p in down)
+                row["last_fail"] = " / ".join(f"{p['label']}: {p['note']}" for p in down)[:300]
         elif len(r1) >= 3 and ok1 == 0:
             why = f"최근 24시간 {len(r1)}번 모두 실패"
         elif len(r1) >= 5 and ok1 / len(r1) < 0.5:
             why = f"최근 24시간 성공 {ok1}/{len(r1)}"
         row["alarm"] = why
-        row["diag"] = diagnose(recs, now)
+        row["diag"] = diagnose(recs, now) if parts_v is None else [f"{p['label']}: {x}" for p in parts_v for x in p["diag"]]
         row["_recs"] = recs
         rows.append(row)
     # 시험 수집이 인증서 오류로 실패: 같은 시각(±30분)에 다른 출처는 성공했는지 → 한 사이트만의 문제인지 이 PC 쪽 문제인지

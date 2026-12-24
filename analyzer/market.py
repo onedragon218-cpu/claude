@@ -25,6 +25,7 @@ import json
 import os
 import re
 import threading
+import time
 import urllib.parse
 import urllib.request
 
@@ -234,6 +235,9 @@ def _refresh(conn=None, force=False, now=None):
         d["krx_api"] = {**(d.get("krx_api") or {}), "error": None, "ended": True,
                         "note": f"한국거래소 Open API 서비스 종료({KRX_API_END}) — 부르지 않음(지수 종가는 ECOS·FnGuide로 대신)"}
         res["krx_api"] = "종료"
+    elif xkey and not force and "인증 실패" in str((d.get("krx_api") or {}).get("error") or "") \
+            and str((d.get("krx_api") or {}).get("error_at") or "")[:10] == today:
+        pass          # 키·이용 신청 문제는 2시간 뒤 다시 불러도 같음 → 하루 한 번만([지금 다시 받기]는 바로 부름, 2026-12-24)
     elif xkey and not (datagokr_key() and d.get("dg_daily") and not d.get("dg_note")) and (force or ((d.get("krx_api") or {}).get("at", "")[:10] != today and not recent("krx_try"))):
         d["krx_try"] = now.isoformat(" ", "seconds")
         try:
@@ -305,8 +309,17 @@ def _dg_get(key, url, params):
     q = urllib.parse.urlencode({"resultType": "json", **params})
     req = urllib.request.Request(f"{url}?serviceKey={k}&{q}", headers={"User-Agent": UA})
     try:
-        with urllib.request.urlopen(req, timeout=60) as r:
-            text = r.read().decode("utf-8", "replace")
+        for i in range(2):               # 접속이 잠깐 끊기면 3초 뒤 한 번 더(2026-12-24, FnGuide 받기와 같은 방식). HTTP 오류는 다시 부르지 않음
+            try:
+                with urllib.request.urlopen(req, timeout=60) as r:
+                    text = r.read().decode("utf-8", "replace")
+                break
+            except urllib.error.HTTPError:
+                raise
+            except OSError:
+                if i:
+                    raise
+                time.sleep(3)
     except urllib.error.HTTPError as e:
         why = {401: "인증 실패(401 Unauthorized) — 키가 맞지 않음(마이페이지 일반 인증키 확인)",
                403: "거절(403 Forbidden) — 이 API의 활용신청이 확인되지 않음",
@@ -314,6 +327,8 @@ def _dg_get(key, url, params):
         raise DgError(why) from None
     except urllib.error.URLError as e:
         raise DgError(f"접속 실패: {type(e.reason).__name__}") from None
+    except OSError as e:                     # 응답을 읽다가 끊김·시간 초과(URLError로 감싸이지 않음)
+        raise DgError(f"접속 실패: {type(e).__name__}") from None
     if text.lstrip().startswith("<"):        # 인증 오류 등은 XML로 오는 일이 있음
         m = re.search(r"<(?:returnAuthMsg|resultMsg|errMsg)>([^<]*)<", text)
         raise DgError("응답: " + (m.group(1) if m else text[:80]))
