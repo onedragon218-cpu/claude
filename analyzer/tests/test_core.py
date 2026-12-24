@@ -3061,6 +3061,37 @@ class T(unittest.TestCase):
             self.assertEqual(sorted(done), ["111111", "222222", "333333", "444444"])   # 차례를 넘겨준 뒤에도 이어서 끝까지
             self.assertIsNone(collectlock.status())
 
+    def test_market_post_errors_are_reported(self):
+        """[지금 다시 받기]·파일 가져오기에서 오류가 나도 연결을 끊지 않고 이유를 보냄(2026-12-25)"""
+        import json as _j, threading, urllib.error, urllib.request
+        from unittest import mock
+        from analyzer import market, server
+        def bad(e):
+            def f(*a, **k):
+                raise e
+            return f
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(config, "DATA_DIR", d), mock.patch.object(config, "DB_PATH", os.path.join(d, "t.db")):
+            s = server.Server(("127.0.0.1", 0), server.H)
+            threading.Thread(target=s.serve_forever, daemon=True).start()
+            op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            def post(path, data=b""):
+                try:
+                    with op.open(urllib.request.Request(f"http://127.0.0.1:{s.server_address[1]}{path}", method="POST", data=data), timeout=10) as r:
+                        return r.status, _j.loads(r.read())
+                except urllib.error.HTTPError as e:
+                    with e:
+                        return e.code, _j.loads(e.read())
+            try:
+                with mock.patch.object(market, "refresh", bad(PermissionError(13, "x"))):
+                    c, j = post("/api/market/refresh")
+                    self.assertEqual(c, 500); self.assertIn("다른 프로그램이 쓰는 중", j["error"]); self.assertIn("PermissionError", j["error"])
+                with mock.patch.object(market, "import_krx", bad(ValueError("표 형식"))):
+                    self.assertEqual(post("/api/market/import?name=a.csv", b"abc"), (500, {"error": "ValueError: 표 형식"}))
+                with mock.patch.object(market, "refresh", lambda *a, **k: {"ecos": "성공 1건"}):
+                    self.assertEqual(post("/api/market/refresh"), (200, {"result": {"ecos": "성공 1건"}}))
+            finally:
+                s.shutdown(); s.server_close()
+
     def test_source_market_judged_per_source(self):
         """시장 온도 경보(2026-12-24): 네 출처를 합쳐 세지 않고 따로 판정, 문제인 출처 이름을 적음"""
         import datetime as dtm

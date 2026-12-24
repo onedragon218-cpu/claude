@@ -2979,6 +2979,8 @@ document.addEventListener('click', async e => { if (!e.target.closest('#b-canary
     setTimeout(()=>location.reload(), 3000); }
   catch(err){ $('#b-canarymsg').textContent = '실패: ' + err.message; b.disabled = false; } });
 // 시장 온도(2026-12-17): 코스피가 자기 과거 대비 어디쯤인지 — 화면 위 한 줄, 누르면 펼침. 매매 신호가 아님
+// 브라우저가 앱 서버에 닿지 못했을 때(TypeError: Failed to fetch 등)는 무슨 뜻인지 풀어서 표시
+const mktErr = e => e instanceof TypeError ? `앱 서버와 연결이 끊김 — 새로고침(F5) 뒤 다시 눌러 주세요. 화면이 안 열리면 앱을 다시 켜 주세요 (${e.message})` : e.message;
 async function loadMarket(){
   if (!SERVED) return;
   try { const r = await fetch('/api/market'); const j = await r.json(); if (j.error) throw new Error(j.error); renderMarket(j); }
@@ -3089,7 +3091,7 @@ document.addEventListener('click', async e => {
   const b = $('#mkt-ref'); b.disabled = true; $('#mkt-msg').textContent = '받는 중…';
   try { const r = await fetch('/api/market/refresh', {method:'POST'}); const j = await r.json(); if (j.error) throw new Error(j.error);
     $('#mkt-msg').textContent = Object.entries(j.result||{}).map(([k,v])=>`${k}: ${v}`).join(' · ') || '오늘 이미 받음'; setTimeout(loadMarket, 1500); }
-  catch(err){ $('#mkt-msg').textContent = '실패: ' + err.message; b.disabled = false; } });
+  catch(err){ $('#mkt-msg').textContent = '실패: ' + mktErr(err); b.disabled = false; } });
 document.addEventListener('change', async e => { if (e.target.id !== 'mkt-file' || !e.target.files.length) return;
   const fs = [...e.target.files], out = []; let ok = 0;      // 여러 파일을 한 번에 골라도 하나씩 차례로
   try { for (const f of fs){ $('#mkt-msg').textContent = `가져오는 중… ${out.length+1}/${fs.length}`;
@@ -3098,7 +3100,7 @@ document.addEventListener('change', async e => { if (e.target.id !== 'mkt-file' 
       out.push(`${f.name} — ` + (R.ok ? `넣음: ${R.n}일(모두 ${R.months}개월) · ${(R.check||[]).join(' / ')}` : `넣지 않음: ${R.why||''} ${(R.check||[]).join(' / ')}`)); }
     window.MKT_IMP = out.join(' ‖ '); $('#mkt-msg').textContent = window.MKT_IMP;
     e.target.value = ''; if (ok) setTimeout(loadMarket, 1500); }
-  catch(err){ $('#mkt-msg').textContent = '실패: ' + err.message; } });
+  catch(err){ $('#mkt-msg').textContent = '실패: ' + mktErr(err); } });
 function renderSources(){
   const S = D.sources; if (!S || S.error){ return; }
   const A = S.alarms||[];

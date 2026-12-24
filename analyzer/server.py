@@ -356,6 +356,15 @@ class H(BaseHTTPRequestHandler):
         finally:
             conn.close()
 
+    def _market_fail(self, e):
+        """시장 온도 받기·가져오기 오류: 연결을 끊지 않고 이유를 보냄(2026-12-25: 화면에 'Failed to fetch'만 나오던 문제)"""
+        why = f"{type(e).__name__}: {e}"[:200]
+        if isinstance(e, PermissionError):
+            why = "앱 자료 파일을 다른 프로그램이 쓰는 중이라 저장하지 못함 — 잠시 뒤 다시 (" + why + ")"
+        elif "locked" in str(e):
+            why = "다른 수집이 자료를 저장하는 중 — 잠시 뒤 다시 (" + why + ")"
+        return self._send(500, json.dumps({"error": why}, ensure_ascii=False), "application/json")
+
     def do_POST(self):
         u = urllib.parse.urlparse(self.path)
         if not self._gate("POST", u):
@@ -390,14 +399,20 @@ class H(BaseHTTPRequestHandler):
                 if n <= 0 or n > 20_000_000:
                     return self._send(400, json.dumps({"error": "파일이 비었거나 너무 큽니다(20MB까지)"}, ensure_ascii=False), "application/json")
                 raw = self.rfile.read(n)
-                res = market.import_krx(raw, (q.get("name") or [""])[0])
+                try:
+                    res = market.import_krx(raw, (q.get("name") or [""])[0])
+                except Exception as e:      # noqa: BLE001
+                    return self._market_fail(e)
                 return self._send(200, json.dumps({"result": res}, ensure_ascii=False), "application/json")
-            conn = db.connect()
             try:
-                res = market.refresh(conn, force=True)
-                conn.commit()
-            finally:
-                conn.close()
+                conn = db.connect()
+                try:
+                    res = market.refresh(conn, force=True)
+                    conn.commit()
+                finally:
+                    conn.close()
+            except Exception as e:      # noqa: BLE001
+                return self._market_fail(e)
             return self._send(200, json.dumps({"result": res}, ensure_ascii=False), "application/json")
         if u.path == "/api/universe/add":
             from . import universe
