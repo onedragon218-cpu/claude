@@ -34,7 +34,8 @@ def collect(conn, code, stats=None, today=None):
                          (code, json.dumps(info, ensure_ascii=False), today.isoformat(), db.now()))
             db.log_fetch(conn, "kiwoom_info", code, code, True, 1)
         except kiwoom.KiwoomUnavailable as e:
-            db.log_fetch(conn, "kiwoom_info", code, code, False, 0, str(e)[:200])
+            if not isinstance(e, kiwoom.KiwoomPaused):          # 쉬는 중은 부르지 않은 것 → 실패로 세지 않음
+                db.log_fetch(conn, "kiwoom_info", code, code, False, 0, str(e)[:200])
             if stats:
                 stats.notes.append(f"키움 종목정보 미확보: {e}")
     if not db.fetched_recently(conn, "kiwoom_flows", code, 1, ok_only=True):
@@ -49,7 +50,8 @@ def collect(conn, code, stats=None, today=None):
                              (code, r["dt"], r["price"], r["foreign"], r["inst"], r["indiv"], db.now()))
             db.log_fetch(conn, "kiwoom_flows", code, code, True, len(rows))
         except kiwoom.KiwoomUnavailable as e:
-            db.log_fetch(conn, "kiwoom_flows", code, code, False, 0, str(e)[:200])
+            if not isinstance(e, kiwoom.KiwoomPaused):
+                db.log_fetch(conn, "kiwoom_flows", code, code, False, 0, str(e)[:200])
     conn.commit()
 
 

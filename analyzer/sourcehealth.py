@@ -45,11 +45,20 @@ def _is_fail(r):
 def run_canary(conn, force=False):
     """하루 한 번 출처마다 삼성전자로 시험 수집. 결과는 수집 기록(source='canary', key=출처 이름)에 남김"""
     from .collectors import fnguide, kiwoom, news, prices, wisereport
+    if force:
+        kiwoom.clear_pause()          # [시험 수집 지금 다시]: IP를 등록한 뒤 바로 확인할 수 있게
+
+    def price():
+        if kiwoom.find_cli():
+            try:
+                return kiwoom.daily(CANARY, dt.date.today().strftime("%Y%m%d"))
+            except kiwoom.KiwoomPaused:
+                pass                  # 키움이 IP 문제로 쉬는 중 → 실제 수집과 같이 네이버로
+        return prices.fetch_naver_daily(CANARY, count=30)
     tests = [
         ("WiseReport 컨센서스", lambda: len(wisereport.fetch(CANARY)[1]) > 0),
         ("FnGuide", lambda: len(fnguide.fetch_highlight(CANARY)[1]) > 0 and len(fnguide.fetch(CANARY)[1]) > 0),
-        ("주가(키움·네이버)", lambda: len((kiwoom.daily(CANARY, dt.date.today().strftime("%Y%m%d")) if kiwoom.find_cli()
-                                     else prices.fetch_naver_daily(CANARY, count=30))["rows"]) > 0),
+        ("주가(키움·네이버)", lambda: len(price()["rows"]) > 0),
         ("뉴스", lambda: len(news.fetch("삼성전자", dt.date.today() - dt.timedelta(days=7))[2]) > 0),
     ]
     import time
@@ -122,6 +131,32 @@ def diagnose(recs, now):
     return out
 
 
+KIWOOM = "키움 종목정보·수급"
+
+
+def _kiwoom_ip(conn, r1, d1):
+    """키움 8050(IP 문제) 판정 → (경보 문구 또는 None, 안내 문구 또는 None, 8050을 뺀 24시간 기록).
+    8050 뒤에 성공이 있으면 지금은 되는 것 → 경보하지 않고 안내. 최근 호출이 3번 넘게 이어서 8050이면 막힌 것 → 경보"""
+    is_ip = lambda r: not r["ok"] and "8050" in str(r["note"] or "")
+    seq = [dict(r) for r in conn.execute("SELECT ok, note, fetched_at FROM fetch_log WHERE source IN ('kiwoom_info','kiwoom_flows','kiwoom_daily') "
+                                         "AND fetched_at>=? ORDER BY id", (d1,))]
+    ip = [r for r in seq if is_ip(r)]
+    if not ip:
+        return None, None, r1
+    rest = [r for r in r1 if not is_ip(r)]
+    tail = 0
+    for r in reversed(seq):
+        if not is_ip(r):
+            break
+        tail += 1
+    span = f"{ip[0]['fetched_at'][5:16]} ~ {ip[-1]['fetched_at'][5:16]}"
+    if tail >= 3:
+        return f"{seq[-tail]['fetched_at'][5:16]}부터 IP 문제(8050)로 막힘 — 지금 공인 IP를 키움에 등록해야 함", None, rest
+    if tail:
+        return None, f"마지막 호출이 IP 문제(8050)로 거절됨({ip[-1]['fetched_at'][5:16]}) — 30분마다 다시 확인", rest
+    return None, f"지금은 정상 — 24시간 안 IP 문제(8050) 실패 {len(ip)}건({span}) 뒤 다시 성공", rest
+
+
 def _parts(name, recs, d1, now):
     """묶음 출처를 하나씩 판정 → [{label, n1, ok1, last_ok, state, alarm, note, diag}]. 기록이 없는 출처는 뺌.
     down = 24시간 안에 3번 이상 시도했는데 성공 없음, failing = 마지막 시도가 실패(24시간 안 성공이 있거나 시도가 적음)"""
@@ -188,6 +223,17 @@ def status(conn, now=None):
             if down:
                 why = " · ".join(f"{p['label']} 최근 24시간 {p['n1']}번 모두 실패" for p in down)
                 row["last_fail"] = " / ".join(f"{p['label']}: {p['note']}" for p in down)[:300]
+        elif name == KIWOOM:
+            why, row["info"], rest = _kiwoom_ip(conn, r1, d1)
+            bad = sum(1 for r in rest if _is_fail(r))
+            if not why and len(rest) >= 3 and bad == len(rest):
+                why = f"최근 24시간 {len(rest)}번 모두 실패" + (" (IP 문제 제외)" if len(rest) != len(r1) else "")
+            elif not why and len(rest) >= 5 and (len(rest) - bad) / len(rest) < 0.5:
+                why = f"최근 24시간 성공 {len(rest) - bad}/{len(rest)}" + (" (IP 문제 제외)" if len(rest) != len(r1) else "")
+            from .collectors import kiwoom
+            until = kiwoom.paused_until()
+            if until and not why:
+                row["info"] = f"IP 문제(8050)로 {dt.datetime.fromtimestamp(until):%H:%M}까지 쉬는 중 — 주가는 네이버에서 받음"
         elif len(r1) >= 3 and ok1 == 0:
             why = f"최근 24시간 {len(r1)}번 모두 실패"
         elif len(r1) >= 5 and ok1 / len(r1) < 0.5:

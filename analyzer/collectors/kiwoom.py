@@ -7,6 +7,7 @@
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -14,10 +15,60 @@ import time
 ALLOWED = {("domestic", "stocks", "info"), ("domestic", "candles", "daily"), ("domestic", "candles", "by-stock"), ("doctor",)}
 _GAP = 0.35          # 호출 사이 최소 간격(초) — 호출 한도(429) 예방
 _T = {"last": 0.0}
+PAUSE_MIN = 30       # IP 문제(8050)로 거절되면 이 시간(분) 동안 부르지 않음(2026-12-25: 밤새 회사마다 불러 실패 546건)
+_P = {"until": 0.0}
+_IP_ERR = re.compile(r"(?<!\d)8050(?!\d)")
 
 
 class KiwoomUnavailable(Exception):
     pass
+
+
+class KiwoomPaused(KiwoomUnavailable):
+    """8050 뒤 쉬는 중이라 부르지 않음 — 실제 호출이 아니므로 수집 기록에 실패로 남기지 않는다"""
+
+
+def _pause_path():
+    from .. import config
+    return os.path.join(config.DATA_DIR, "kiwoom_pause.json")
+
+
+def paused_until():
+    """쉬는 중이면 끝나는 시각(epoch 초), 아니면 None. 화면 서버와 백그라운드 수집이 같은 파일을 봄"""
+    until = _P["until"]
+    try:
+        with open(_pause_path(), encoding="utf-8") as f:
+            until = float(json.load(f).get("until") or 0)
+    except FileNotFoundError:
+        pass                          # 저장하지 못한 경우(아래)는 이 프로그램 안의 값만 씀
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    left = until - time.time()
+    return until if 0 < left <= PAUSE_MIN * 60 + 5 else None      # PC 시계가 바뀌어도 30분보다 오래 쉬지 않음
+
+
+def _set_pause():
+    _P["until"] = time.time() + PAUSE_MIN * 60
+    try:
+        os.makedirs(os.path.dirname(_pause_path()), exist_ok=True)
+        with open(_pause_path(), "w", encoding="utf-8") as f:
+            json.dump({"until": _P["until"], "why": "8050"}, f)
+    except OSError:
+        pass
+
+
+def clear_pause():
+    _P["until"] = 0.0
+    try:
+        os.remove(_pause_path())
+    except OSError:
+        pass
+
+
+def _forced():
+    """사용자가 [다시 받기]로 키움·주가를 직접 고른 경우는 쉬는 중이라도 부름"""
+    from .. import db
+    return bool(db.FORCE & {"price", "kiwoom_info", "kiwoom_flows"})
 
 
 def find_cli():
@@ -37,6 +88,24 @@ def find_cli():
 
 
 def _call(args, timeout=90):
+    """_run에 '8050이면 30분 쉬기'를 더함. 쉬는 시간이 끝나면 다음 호출 한 번이 확인을 겸함(또 8050이면 다시 30분)"""
+    if tuple(args[:1]) == ("doctor",):
+        return _run(args, timeout)
+    until = paused_until()
+    if until and not _forced():
+        raise KiwoomPaused(f"키움이 IP 문제(8050)로 거절해 {time.strftime('%H:%M', time.localtime(until))}까지 쉬는 중")
+    try:
+        d = _run(args, timeout)
+    except KiwoomUnavailable as e:
+        if _IP_ERR.search(str(e)):
+            _set_pause()
+        raise
+    if _P["until"] or until:
+        clear_pause()
+    return d
+
+
+def _run(args, timeout=90):
     """허용한 조회 명령만 실행해 JSON을 돌려준다."""
     if tuple(args[:3]) not in ALLOWED and tuple(args[:1]) not in ALLOWED:
         raise KiwoomUnavailable(f"허용하지 않은 명령: {' '.join(args[:3])}")

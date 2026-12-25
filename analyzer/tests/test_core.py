@@ -3061,6 +3061,76 @@ class T(unittest.TestCase):
             self.assertEqual(sorted(done), ["111111", "222222", "333333", "444444"])   # 차례를 넘겨준 뒤에도 이어서 끝까지
             self.assertIsNone(collectlock.status())
 
+    def test_kiwoom_pause_after_ip_reject(self):
+        """8050이면 30분 쉬고 한 번만 확인, 쉬는 중은 실패로 기록하지 않음, 직접 다시 받기는 바로 부름(2026-12-25)"""
+        from unittest import mock
+        from analyzer import kiwoom_store, sourcehealth
+        from analyzer.collectors import kiwoom
+        n, st, clock = {"c": 0}, {"bad": True}, {"t": 1_800_000_000.0}
+        def run(args, timeout=90):
+            n["c"] += 1
+            if st["bad"]:
+                raise kiwoom.KiwoomUnavailable("단말기 인증에 실패했습니다 (8050): IP가 등록되지 않았습니다")
+            return {"stk_nm": "x"}
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(config, "DATA_DIR", d), mock.patch.object(kiwoom, "_run", run), \
+                mock.patch.object(kiwoom, "find_cli", lambda: "cli"), mock.patch.object(kiwoom.time, "time", lambda: clock["t"]), \
+                mock.patch.dict(kiwoom._P, {"until": 0.0}):
+            conn = db.connect(os.path.join(d, "t.db"))
+            for c in ("000010", "000020", "000030"):
+                kiwoom_store.collect(conn, c)
+            self.assertEqual(n["c"], 1)                                                    # 예전에는 6번
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM fetch_log WHERE ok=0").fetchone()[0], 1)
+            kiwoom._P["until"] = 0.0                                                       # 다른 프로그램도 파일을 보고 쉼
+            self.assertRaises(kiwoom.KiwoomPaused, kiwoom.stock_info, "000010")
+            with mock.patch.object(db, "FORCE", {"kiwoom_info"}):
+                with self.assertRaises(kiwoom.KiwoomUnavailable) as cm:
+                    kiwoom.stock_info("000010")
+                self.assertNotIsInstance(cm.exception, kiwoom.KiwoomPaused)
+            self.assertEqual(n["c"], 2)
+            clock["t"] += 31 * 60; st["bad"] = False
+            kiwoom.stock_info("000010")                                                    # 확인 한 번 → 성공 → 계속
+            self.assertIsNone(kiwoom.paused_until()); self.assertFalse(os.path.exists(kiwoom._pause_path()))
+            kiwoom.stock_info("000020"); self.assertEqual(n["c"], 4)
+            # 다른 오류(예: 종목코드 058050)는 쉬지 않음
+            with mock.patch.object(kiwoom, "_run", mock.Mock(side_effect=kiwoom.KiwoomUnavailable("시간 초과 058050"))):
+                self.assertRaises(kiwoom.KiwoomUnavailable, kiwoom.stock_info, "058050")
+            self.assertIsNone(kiwoom.paused_until())
+            # 시험 수집: 쉬는 중이면 네이버로
+            kiwoom._set_pause()
+            from analyzer.collectors import fnguide, news, prices, wisereport
+            with mock.patch.object(prices, "fetch_naver_daily", lambda *a, **k: {"rows": [1]}), mock.patch.object(wisereport, "fetch", lambda c: (0, [1])), \
+                    mock.patch.object(fnguide, "fetch_highlight", lambda c: (0, [1])), mock.patch.object(fnguide, "fetch", lambda c: (0, [1])), \
+                    mock.patch.object(news, "fetch", lambda *a: (0, 0, [1])):
+                self.assertTrue(sourcehealth.run_canary(conn)["주가(키움·네이버)"])
+            conn.close()
+
+    def test_kiwoom_ip_alarm_only_while_blocked(self):
+        import datetime as dtm
+        from unittest import mock
+        from analyzer import sourcehealth as SH
+        now = dtm.datetime(2026, 12, 25, 13, 30)
+        def run(recs):
+            with tempfile.TemporaryDirectory() as d, mock.patch.object(config, "DATA_DIR", d):
+                conn = db.connect(os.path.join(d, "t.db"))
+                for h, ok, note in recs:
+                    conn.execute("INSERT INTO fetch_log(source,key,fetched_at,ok,note) VALUES ('kiwoom_info','x',?,?,?)",
+                                 ((now - dtm.timedelta(hours=h)).strftime("%Y-%m-%d %H:%M:%S"), ok, note))
+                conn.commit()
+                r = next(x for x in SH.status(conn, now)["rows"] if x["name"] == SH.KIWOOM)
+                conn.close()
+                return r
+        ip = "단말기 인증에 실패했습니다 (8050)"
+        r = run([(14, 0, ip)] * 546 + [(1, 1, None)] * 136)                        # 사용자 화면(136/682): 지금은 정상
+        self.assertEqual((r["ok1"], r["n1"]), (136, 682)); self.assertIsNone(r["alarm"]); self.assertIn("지금은 정상", r["info"])
+        r = run([(9, 1, None)] * 100 + [(h, 0, ip) for h in (3, 2, 1)])              # 계속 막힘
+        self.assertIn("IP 문제(8050)로 막힘", r["alarm"])
+        r = run([(9, 1, None)] * 100 + [(1, 0, ip)])
+        self.assertIsNone(r["alarm"]); self.assertIn("30분마다", r["info"])
+        r = run([(9, 0, ip)] * 5 + [(2, 0, "시간 초과")] * 5 + [(1, 1, None)])        # 다른 원인의 실패는 그대로 경보
+        self.assertIn("1/6", r["alarm"])
+        r = run([(1, 1, None)] * 5)
+        self.assertIsNone(r["alarm"]); self.assertIsNone(r["info"])
+
     def test_market_post_errors_are_reported(self):
         """[지금 다시 받기]·파일 가져오기에서 오류가 나도 연결을 끊지 않고 이유를 보냄(2026-12-25)"""
         import json as _j, threading, urllib.error, urllib.request

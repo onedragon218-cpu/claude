@@ -469,7 +469,8 @@ def collect(conn, code, P, stats, offline=False, fresh=False):
                 db.log_fetch(conn, "kiwoom_daily", code, code, True, len(pdata["rows"]))
                 got = True
             except kiwoom.KiwoomUnavailable as e:
-                db.log_fetch(conn, "kiwoom_daily", code, code, False, 0, str(e)[:200])
+                if not isinstance(e, kiwoom.KiwoomPaused):
+                    db.log_fetch(conn, "kiwoom_daily", code, code, False, 0, str(e)[:200])
                 stats.notes.append(f"키움 주가 실패 → 네이버로: {e}")
         if not got:
             try:
@@ -1160,7 +1161,8 @@ def refresh_price_history(conn, code, P, stats=None):
             stats.req("Kiwoom")
         raw = kiwoom.daily(code, today, pages=PRICE_HIST_PAGES, adjusted=False)
     except kiwoom.KiwoomUnavailable as e:
-        db.log_fetch(conn, "price_hist", code, code, False, 0, str(e)[:200])
+        if not isinstance(e, kiwoom.KiwoomPaused):
+            db.log_fetch(conn, "price_hist", code, code, False, 0, str(e)[:200])
         return False
     ye_a, ye_r = prices.year_end(adj["rows"]), prices.year_end(raw["rows"])
     n = 0
@@ -1721,7 +1723,8 @@ def update_price(code, base_year=None, conn=None):
                 db.log_fetch(conn, "kiwoom_daily", code, code, True, len(pdata["rows"]))
                 got = True
             except kiwoom.KiwoomUnavailable as e:
-                db.log_fetch(conn, "kiwoom_daily", code, code, False, 0, str(e)[:200])
+                if not isinstance(e, kiwoom.KiwoomPaused):
+                    db.log_fetch(conn, "kiwoom_daily", code, code, False, 0, str(e)[:200])
                 stats.notes.append(f"키움 주가 실패 → 네이버로: {e}")
         if not got:
             try:
