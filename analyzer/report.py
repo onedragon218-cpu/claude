@@ -116,7 +116,7 @@ def payload(conn, code, base_year=None, last_run=None):
             if series[m].get(y, {}).get("est") is None:
                 missing.append({"year": y, "metric": m, "reason": "컨센서스 미확보"})
     val = [dict(r) for r in conn.execute("SELECT * FROM validation WHERE stock_code=? ORDER BY check_no, fiscal_year", (code,))]
-    fetches = [dict(r) for r in conn.execute("SELECT * FROM fetch_log WHERE stock_code=? ORDER BY id DESC LIMIT 60", (code,))]
+    fetches = [dict(r) for r in conn.execute("SELECT * FROM fetch_log WHERE stock_code=? AND source!='news_q' ORDER BY id DESC LIMIT 60", (code,))]
     last_collect = conn.execute("SELECT MAX(collected_at) FROM facts WHERE stock_code=? AND source!='derived'", (code,)).fetchone()[0]
     last_verify = conn.execute("SELECT MAX(verified_at) FROM facts WHERE stock_code=?", (code,)).fetchone()[0]
     companies = G("회사 목록", lambda: [dict(r) for r in conn.execute(

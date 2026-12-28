@@ -397,6 +397,10 @@ def add_news(conn, code, items, source, query=None):
     for it in items:
         if not it.get("title") or not it.get("published"):
             continue
+        if source and source.startswith("구글"):      # 2026-12-28 전에는 오전 9시 전 구글 기사가 하루 전 날짜로 저장됨 → 같은 기사가 두 번 들어가지 않게
+            day0 = (dt.date.fromisoformat(it["published"]) - dt.timedelta(days=1)).isoformat()
+            if conn.execute("SELECT 1 FROM news WHERE stock_code=? AND published=? AND title=? AND source LIKE '구글%'", (code, day0, it["title"])).fetchone():
+                continue
         n += conn.execute("INSERT OR IGNORE INTO news(stock_code, published, title, link, press, description, source, query, "
                           "collected_at) VALUES (?,?,?,?,?,?,?,?,?)",
                           (code, it["published"], it["title"], it.get("link"), it.get("press"), it.get("description"),

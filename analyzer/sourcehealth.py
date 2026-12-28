@@ -213,7 +213,7 @@ def status(conn, now=None):
         d3 = (now - dt.timedelta(days=THROTTLE_DAYS)).strftime("%Y-%m-%d %H:%M:%S")
         real_ok = max((r["fetched_at"] for r in recs if r["ok"]), default=None)
         if (thr or can_thr) and not (real_ok and real_ok >= d3) and min([r["fetched_at"] for r in thr] + ([can["fetched_at"]] if can_thr else [])) < d3:
-            why = f"{THROTTLE_DAYS}일 넘게 일시 차단(HTTP 429)만 이어지고 성공이 없음 — 요청을 줄이거나 다른 출처(네이버 키)를 써야 함"
+            why = f"{THROTTLE_DAYS}일 넘게 일시 차단(HTTP 429)만 이어지고 성공이 없음 — 요청을 줄이거나 다른 뉴스 출처가 필요함"
         elif can_thr:
             why = None                              # 일시 차단: 고장 아님 → 경보 대신 '출처 상태'에 표시만
         elif can and not can["ok"] and can["fetched_at"] >= d1:

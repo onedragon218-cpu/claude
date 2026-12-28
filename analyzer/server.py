@@ -957,9 +957,11 @@ def collector_round():
     finally:
         conn.close()
     if not codes:
-        COLLECTOR.update(state="대기", why="갱신 필요한 회사 없음" if not due else f"갱신 필요 {len(due)}곳은 6시간 안에 이미 받아 봄(받기 실패가 이어지면 B탭 기록 확인)",
-                         current=None)
-        return 0
+        n = news_catchup(names) if due else 0
+        if n is None:                          # 다른 수집이 도는 중(이유는 안에서 적음)
+            return 0
+        COLLECTOR.update(state="대기", why=_wait_why(), current=None)
+        return n
     if not collectlock.acquire("background", kind="자동 수집(화면 서버)", total=len(codes)):
         st = collectlock.status() or {}
         COLLECTOR.update(state="대기", why=f"다른 수집이 도는 중: {st.get('kind') or '?'} {st.get('done', 0)}/{st.get('total', '?')}")
@@ -988,6 +990,91 @@ def collector_round():
     finally:
         collectlock.release()
         COLLECTOR.update(state="대기", why=None, done=n, current=None, last_round=db.now())
+    return n
+
+
+NEWS_CATCHUP_MAX = 40                      # 한 번에 이어 받을 회사 수(잠금을 오래 잡지 않게 — 남은 곳은 1분 뒤 다음 차례)
+
+
+def _news_left(conn):
+    """뉴스 기한이 지난 회사(오래된 곳부터). 막힘(429)이 아닌 이유로 실패한 곳은 6시간 뒤에 다시"""
+    from . import collectlock
+    from .sourcehealth import THROTTLED
+    import datetime as _dt
+    st = collectlock.company_status(conn)
+    recent = (_dt.datetime.now() - _dt.timedelta(hours=COLLECTOR_RECENT_H)).strftime("%Y-%m-%d %H:%M:%S")
+    last = {r["stock_code"]: r for r in conn.execute(
+        "SELECT stock_code, ok, note, fetched_at FROM fetch_log WHERE id IN (SELECT MAX(id) FROM fetch_log WHERE source='news' GROUP BY stock_code)")}
+    left = [c for c, s in st.items() if "뉴스" in s["due"]]
+    now_ok = [c for c in left if not (c in last and last[c]["fetched_at"] >= recent and not last[c]["ok"]
+                                      and not THROTTLED.search(str(last[c]["note"] or "")))]
+    return left, sorted(now_ok, key=lambda c: st[c]["news"] or "")
+
+
+def _news_blocked():
+    """구글이 막아 뉴스를 받을 수 없으면 다시 시도할 시각, 아니면 None(네이버 키가 살아 있으면 네이버로 받음)"""
+    from .collectors import news
+    return None if news.naver_key() else news.google_paused()
+
+
+def _wait_why():
+    from . import collectlock
+    conn = db.connect()
+    try:
+        st = collectlock.company_status(conn)
+        left, now_ok = _news_left(conn)
+    finally:
+        conn.close()
+    other = sum(1 for s in st.values() if set(s["due"]) - {"뉴스"})
+    out = []
+    until = _news_blocked()
+    if left:
+        out.append(f"뉴스 {len(left)}곳 남음: " + (f"구글이 요청이 많다며 잠시 막아 {until:%H:%M}부터 이어서 받음" if until else
+                   "차례로 이어서 받는 중" if now_ok else "받기 실패 — 6시간 뒤 다시(이유는 B탭 '출처 상태'의 뉴스 줄)"))
+    if other:
+        out.append(f"공시·컨센서스 {other}곳은 6시간 안에 다녀와 다음 차례에 받음")
+    return " · ".join(out) or "갱신 필요한 회사 없음"
+
+
+def news_catchup(names):
+    """기한이 지난 뉴스만 이어서 받음(공시·재무 등 다른 자료는 부르지 않음). 구글이 막으면 바로 멈추고 풀린 뒤 이어서(2026-12-28).
+    반환: 받은 회사 수, 다른 수집이 돌고 있으면 None"""
+    from . import collectlock, pcache
+    if _news_blocked():
+        return 0
+    conn = db.connect()
+    try:
+        codes = _news_left(conn)[1][:NEWS_CATCHUP_MAX]
+    finally:
+        conn.close()
+    if not codes:
+        return 0
+    if not collectlock.acquire("background", kind="자동 수집(화면 서버)", total=len(codes)):
+        st = collectlock.status() or {}
+        COLLECTOR.update(state="대기", why=f"다른 수집이 도는 중: {st.get('kind') or '?'} {st.get('done', 0)}/{st.get('total', '?')}")
+        return None
+    n = 0
+    COLLECTOR.update(state="수집 중", why="뉴스만 이어서 받는 중")
+    try:
+        with pcache.batch(), collectlock.keepalive():
+            for i, code in enumerate(codes):
+                with JOB_LOCK:
+                    busy = JOB.get("running")
+                if busy or COLLECTOR_PAUSE.is_set() or _news_blocked():
+                    break
+                label = f"{names.get(code) or ''}({code}) 뉴스"
+                if not collectlock.heartbeat(current=label, done=i, total=len(codes), kind="자동 수집(화면 서버)"):
+                    break
+                COLLECTOR.update(current=label)
+                c2 = db.connect()
+                try:
+                    n += pipeline.collect_news(c2, code, pipeline.Stats()) == "ok"
+                except Exception as e:      # noqa: BLE001  한 곳이 실패해도 다음 곳. 기록을 남겨 6시간 동안 되풀이하지 않게
+                    db.log_fetch(c2, "news", code, code, False, 0, f"{type(e).__name__}: {e}"[:200])
+                finally:
+                    c2.close()
+    finally:
+        collectlock.release()
     return n
 
 

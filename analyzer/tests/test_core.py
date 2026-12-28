@@ -1863,6 +1863,7 @@ class T(unittest.TestCase):
         from analyzer import sourcehealth
         from analyzer.collectors import news
         news._GOOGLE["pause_until"] = None
+        pt = mock.patch.object(news, "_pause_path", lambda p=os.path.join(tempfile.mkdtemp(), "g.json"): p); pt.start(); self.addCleanup(pt.stop)
         err = urllib.error.HTTPError("https://news.google.com/rss/search?q=x", 429, "Too Many Requests", {"Retry-After": "120"}, io.BytesIO(b""))
         calls = []
         def boom(*a, **k):
@@ -1888,6 +1889,110 @@ class T(unittest.TestCase):
         row = next(r for r in sourcehealth.status(conn, now)["rows"] if r["name"] == "뉴스")
         self.assertIn("3일 넘게", row["alarm"])
         conn.close()
+
+    def test_news_pause_and_kst_date(self):
+        """429에 Retry-After가 없으면 30분(예전 1분) · 다른 프로그램도 파일로 함께 쉼 · 구글 날짜는 한국 날짜 · 중간까지 받은 기사 보존"""
+        import datetime as _dt, io, urllib.error
+        from unittest import mock
+        from analyzer.collectors import news
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(config, "DATA_DIR", d), mock.patch.dict(news._GOOGLE, {"pause_until": None, "last": 0.0}), \
+                mock.patch.object(news.time, "sleep", lambda s: None):
+            rss = ("<rss><channel><item><title>가 증설 - 언론</title><link>l</link><pubDate>Sun, 27 Dec 2026 17:00:00 GMT</pubDate>"
+                   "<source>언론</source></item></channel></rss>")
+            n = []
+            def opener(req, timeout=30):
+                n.append(1)
+                if len(n) > 1:
+                    raise urllib.error.HTTPError(req.full_url, 429, "x", {}, io.BytesIO(b""))
+                return mock.MagicMock(__enter__=lambda s: mock.MagicMock(read=lambda: rss.encode()), __exit__=lambda *a: False)
+            with mock.patch("urllib.request.urlopen", opener):
+                with self.assertRaises(news.NewsRateLimited) as cm:
+                    news.google("가", _dt.date(2026, 11, 1), _dt.date(2026, 12, 28))
+            self.assertEqual([x["published"] for x in cm.exception.items], ["2026-12-28"])
+            left = (news.google_paused() - _dt.datetime.now()).total_seconds()
+            self.assertTrue(29 * 60 < left <= 30 * 60, left)
+            news._GOOGLE["pause_until"] = None
+            self.assertIsNotNone(news.google_paused())                      # 다시 켜도 파일로 이어서 쉼
+
+    def test_news_collect_resume_zero_and_gap(self):
+        import datetime as _dt
+        from unittest import mock
+        from analyzer import collectlock, segments
+        from analyzer.collectors import news
+        day = lambda k: (_dt.date.today() - _dt.timedelta(days=k)).isoformat()
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(config, "DATA_DIR", d), mock.patch.dict(news._GOOGLE, {"pause_until": None}), \
+                mock.patch.object(news, "naver_key", lambda: None), \
+                mock.patch.object(segments, "groups", lambda c, code: (None, [{"keywords": ["제지", "펄프"]}], None)):
+            conn = db.connect(os.path.join(d, "t.db")); db.ensure_company(conn, "000010", "가")
+            due = lambda: collectlock.company_status(conn)["000010"]["due"]
+            # 10일 전에 마지막으로 다 받음, 그 뒤 다른 검색(노드)이 넣은 어제 기사 → 시작 날짜는 어제가 아니라 17일 전
+            conn.execute("INSERT INTO fetch_log(source,key,stock_code,fetched_at,ok,n_items) VALUES ('news','000010','000010',?,1,3)", (day(10) + " 09:00:00",))
+            db.add_news(conn, "000010", [{"published": day(1), "title": "노드 기사"}], "구글 뉴스 RSS(노드 조사)", "가 공장")
+            calls = []
+            def fake(q, since, until=None):
+                calls.append((q, since.isoformat()))
+                if q == "가 펄프" and len(calls) == 3:
+                    news._set_pause(_dt.datetime.now() + _dt.timedelta(minutes=30))
+                    raise news.NewsRateLimited("일시 차단")
+                return 1, []
+            with mock.patch.object(news, "google", fake):
+                self.assertIn("뉴스", due())
+                self.assertEqual(pipeline.collect_news(conn, "000010", pipeline.Stats()), "paused")
+                self.assertEqual(calls[0], ("가", day(17)))
+                self.assertIn("뉴스", due())                                  # 다 받지 못했으니 갱신 필요 그대로
+                n_log = conn.execute("SELECT COUNT(*) FROM fetch_log").fetchone()[0]
+                self.assertEqual(pipeline.collect_news(conn, "000010", pipeline.Stats()), "paused")
+                self.assertEqual((len(calls), conn.execute("SELECT COUNT(*) FROM fetch_log").fetchone()[0]), (3, n_log))   # 쉬는 동안 안 부르고 실패로도 안 셈
+                os.remove(news._pause_path()); news._GOOGLE["pause_until"] = None
+                self.assertEqual(pipeline.collect_news(conn, "000010", pipeline.Stats()), "ok")
+                self.assertEqual([c[0] for c in calls[3:]], ["가 펄프"])         # 남은 검색어만
+                self.assertNotIn("뉴스", due())                               # 새 기사 0건이어도 확인한 것으로
+                self.assertEqual(pipeline.collect_news(conn, "000010", pipeline.Stats()), "fresh")
+                with mock.patch.object(db, "FORCE", {"news"}):
+                    self.assertEqual(pipeline.collect_news(conn, "000010", pipeline.Stats()), "ok")
+                self.assertEqual(len(calls), 7)                               # 직접 다시 받기는 검색어 모두
+            # 예전에 하루 전 날짜로 저장된 구글 기사는 다시 넣지 않음
+            db.add_news(conn, "000010", [{"published": day(3), "title": "같은 기사"}], "구글 뉴스 RSS", "가")
+            self.assertEqual(db.add_news(conn, "000010", [{"published": day(2), "title": "같은 기사"}], "구글 뉴스 RSS", "가"), 0)
+            conn.close()
+
+    def test_news_catchup_round(self):
+        """6시간 안에 다녀온 회사도 뉴스만 이어 받음 · 막히면 멈추고 이유 표시 · 컨센서스는 그대로 기다림"""
+        import datetime as _dt
+        from unittest import mock
+        from analyzer import server, collectlock
+        from analyzer.collectors import news
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(config, "DATA_DIR", d), mock.patch.dict(news._GOOGLE, {"pause_until": None}), \
+                mock.patch.object(news, "naver_key", lambda: None):
+            path = os.path.join(d, "t.db"); real = db.connect; conn = real(path)
+            for c in ("111111", "222222", "333333", "444444"):
+                db.ensure_company(conn, c, c)
+                db.log_fetch(conn, "dart_disclosures", c, c, True, 1)
+                if c != "444444":
+                    db.log_fetch(conn, "consensus", c, c, True, 1)
+                collectlock.mark_done(conn, c, "t")
+            db.log_fetch(conn, "news", "333333", "333333", False, 0, "구글: 시간 초과")       # 막힘이 아닌 실패 → 6시간 뒤
+            seen = []
+            def fake(c2, code, stats):
+                seen.append(code)
+                if len(seen) == 2:
+                    news._set_pause(_dt.datetime.now() + _dt.timedelta(minutes=30))
+                    db.log_fetch(c2, "news", code, code, False, 0, "일시 차단"); return "paused"
+                db.log_fetch(c2, "news", code, code, True, 1); return "ok"
+            analyze = mock.Mock()
+            server.COLLECTOR.clear(); server.COLLECTOR.update(state="시작 전")
+            with mock.patch.object(db, "connect", lambda p=None, timeout=30: real(path)), mock.patch.object(server.pipeline, "collect_news", fake), \
+                    mock.patch.object(server.pipeline, "analyze", analyze):
+                self.assertEqual(server.collector_round(), 1)
+                self.assertEqual(len(seen), 2)
+                self.assertIn("뉴스 3곳 남음: 구글이 요청이 많다며", server.COLLECTOR["why"])
+                self.assertIn("공시·컨센서스 1곳", server.COLLECTOR["why"])
+                self.assertEqual(server.collector_round(), 0); self.assertEqual(len(seen), 2)       # 쉬는 동안
+                os.remove(news._pause_path()); news._GOOGLE["pause_until"] = None
+                self.assertEqual(server.collector_round(), 2)                                       # 풀리면 남은 곳
+                self.assertNotIn("333333", seen); self.assertIn("받기 실패", server.COLLECTOR["why"])
+                self.assertIsNone(collectlock.status())
+            analyze.assert_not_called(); conn.close()
 
     def test_validate_metric_label(self):
         """검증 문구에 내부 이름(acc_op) 대신 사람이 읽는 이름"""

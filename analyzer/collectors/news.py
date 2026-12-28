@@ -23,7 +23,7 @@ UA = "corp-analyzer/1.0 (personal research)"
 
 
 class NewsUnavailable(Exception):
-    pass
+    items = ()       # 나눠 받다가 중간에 실패했을 때 그때까지 받은 기사(버리지 않고 저장하려고 · 2026-12-28)
 
 
 class NewsRateLimited(NewsUnavailable):
@@ -31,19 +31,42 @@ class NewsRateLimited(NewsUnavailable):
 
 
 GOOGLE_GAP = 1.0          # 구글 뉴스 요청 사이 쉬는 초(한꺼번에 몰아 보내면 429로 막힘)
-GOOGLE_PAUSE_MIN = 30     # 429를 받으면 이 분 동안 구글 뉴스 요청을 보내지 않음(응답에 Retry-After가 있으면 그 값)
+GOOGLE_PAUSE_MIN = 30     # 429를 받으면 이 분 동안 구글 뉴스 요청을 보내지 않음(응답에 Retry-After가 있으면 그 값, 최소 1분·최대 6시간)
 _GOOGLE = {"pause_until": None, "last": 0.0}
+KST = dt.timezone(dt.timedelta(hours=9))
+
+
+def _pause_path():
+    from .. import config
+    return os.path.join(config.DATA_DIR, "google_pause.json")
+
+
+def _set_pause(until):
+    """화면 서버와 백그라운드 수집이 따로 도는 프로그램이라 파일로 함께 봄(다시 켜도 이어서 쉼)"""
+    _GOOGLE["pause_until"] = until
+    try:
+        os.makedirs(os.path.dirname(_pause_path()), exist_ok=True)
+        with open(_pause_path(), "w", encoding="utf-8") as f:
+            json.dump({"until": until.isoformat(timespec="seconds"), "why": "429"}, f)
+    except OSError:
+        pass
 
 
 def google_paused():
     """구글 뉴스를 쉬는 중이면 다시 시도할 시각(datetime), 아니면 None"""
     t = _GOOGLE["pause_until"]
-    return t if t and t > dt.datetime.now() else None
+    try:
+        with open(_pause_path(), encoding="utf-8") as f:
+            t = dt.datetime.fromisoformat(json.load(f)["until"])
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    now = dt.datetime.now()
+    return t if t and now < t <= now + dt.timedelta(hours=6, minutes=1) else None      # PC 시계가 바뀌어도 6시간보다 오래 쉬지 않음
 
 
 def _rate_limited_msg(until):
     return (f"구글 뉴스가 요청이 많다며 잠시 막음(HTTP 429, 일시 차단) — 출처 고장 아님, {until:%H:%M} 뒤 자동으로 다시 시도"
-            " · 네이버 뉴스 API 키를 넣으면 구글을 거의 쓰지 않음")
+            "(못 받은 회사부터 이어서 받음)")
 
 
 class NaverAuthError(NewsUnavailable):
@@ -85,7 +108,8 @@ def clean(s):
 
 def _date(s):
     try:
-        return email.utils.parsedate_to_datetime(s).date().isoformat()
+        t = email.utils.parsedate_to_datetime(s)
+        return (t.astimezone(KST) if t.tzinfo else t).date().isoformat()      # 구글은 세계 표준시로 적음 → 한국 날짜로(오전 9시 전 기사가 하루 전으로 저장되던 오류 · 2026-12-28)
     except (TypeError, ValueError):
         return None
 
@@ -117,11 +141,12 @@ def _get(url, headers=None):
             raise NaverAuthError(why) from None
         if e.code == 429 and "news.google.com" in url:
             try:
-                wait = max(60, min(6 * 3600, int(e.headers.get("Retry-After") or 0)))
+                wait = int(e.headers.get("Retry-After") or 0)
             except (TypeError, ValueError):
                 wait = 0
-            until = dt.datetime.now() + dt.timedelta(seconds=wait or GOOGLE_PAUSE_MIN * 60)
-            _GOOGLE["pause_until"] = until
+            wait = max(60, min(6 * 3600, wait)) if wait > 0 else GOOGLE_PAUSE_MIN * 60      # 값이 없으면 30분(예전에는 1분만 쉬는 오류 · 2026-12-28)
+            until = dt.datetime.now() + dt.timedelta(seconds=wait)
+            _set_pause(until)
             raise NewsRateLimited(_rate_limited_msg(until)) from None
         raise NewsUnavailable(f"뉴스 접속 실패: HTTP {e.code}{body}") from None
     except Exception as e:
@@ -163,9 +188,17 @@ def naver(query, since, key=None, max_pages=5):
 
 
 def google(query, since, until=None):
-    """구글 뉴스 RSS를 한 달씩 나눠 검색. 반환: (요청 수, 기사 목록)"""
-    until = until or dt.date.today()
-    out, n, start = [], 0, since
+    """구글 뉴스 RSS를 한 달씩 나눠 검색. 반환: (요청 수, 기사 목록). 중간에 실패하면 오류의 items에 그때까지 받은 기사를 담음"""
+    out = []
+    try:
+        return _google(query, since, until or dt.date.today(), out)
+    except NewsUnavailable as e:
+        e.items = list(out)
+        raise
+
+
+def _google(query, since, until, out):
+    n, start = 0, since
     while start <= until:
         end = (start.replace(day=28) + dt.timedelta(days=4)).replace(day=1)
         q = f"{query} after:{start.isoformat()} before:{min(end, until + dt.timedelta(days=1)).isoformat()}"
@@ -213,4 +246,6 @@ def fetch(query, since):
         return ("구글 뉴스 RSS" + (" (네이버 키 거절됨 — B탭 메모 참고)" if bad else "")), n, items
     except NewsUnavailable as e:
         errs.append(f"구글: {e}")
-    raise NewsUnavailable("; ".join(errs))
+        err = (NewsRateLimited if isinstance(e, NewsRateLimited) else NewsUnavailable)("; ".join(errs))
+        err.items = e.items
+        raise err from None

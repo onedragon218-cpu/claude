@@ -723,8 +723,10 @@ def collect_node_news(conn, code, nodes, company, days=183):
         else:
             q = node_query(company, n["name"])
         key = f"{code}:{q}"
-        if db.fetched_recently(conn, "hj_news", key, 7):
+        if db.fetched_recently(conn, "hj_news", key, 7, ok_only=True):      # 실패한 노드는 7일을 기다리지 않고 다음 갱신 때 다시(2026-12-28)
             continue
+        if not _news.naver_key() and _news.google_paused():
+            break                               # 구글이 막은 동안은 부르지 않음 → 다음 갱신 때 이어서
         try:
             items = None
             if _news.naver_key():            # 네이버 API: 노드당 최대 2쪽(200건) — 하루 한도 25,000건에 비해 작게
@@ -734,9 +736,9 @@ def collect_node_news(conn, code, nodes, company, days=183):
                 except _news.NaverAuthError:   # 키 거절 → 구글로
                     items = None
             if items is None:
-                src, _, items = _news.fetch(q, since)
+                src, _, items = _news.fetch(q, max(since, dt.date.today() - dt.timedelta(days=31)))      # 구글은 한 달치만(노드마다 6달을 받으면 막힘)
             got += db.add_news(conn, code, items, f"{src}(노드 조사)", q)
-            db.log_fetch(conn, "hj_news", key, code, True, len(items))
+            db.log_fetch(conn, "hj_news", key, code, True, max(1, len(items)))
         except Exception as e:     # noqa: BLE001
             db.log_fetch(conn, "hj_news", key, code, False, 0, str(e)[:200])
     conn.commit()
