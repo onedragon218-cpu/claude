@@ -635,22 +635,51 @@ def _news_start(conn, code, q, name, since):
     return max(since, _dt.date.fromisoformat(r[:10]) - _dt.timedelta(days=7)) if r else since
 
 
+def naver_fill(conn, code, name, since, stats, forced=False):
+    """구글이 막힌 동안 네이버로 회사 이름만 검색해 최근 20일을 보충(2026-12-29 사용자 결정). 3일에 한 번, 실패하면 6시간 뒤.
+    구글 쪽 '다 받은 때'는 건드리지 않아 구글이 풀리면 같은 기간을 다시 받음. 반환: 'naver' 또는 'paused'"""
+    import datetime as _dt
+    from .collectors import news
+    db.purge_naver(conn, news.NAVER_KEEP_DAYS)
+    if not news.naver_ready():
+        return "paused"
+    if not forced:
+        r = db.last_fetch(conn, "news_nv", code)
+        if db.fetched_recently(conn, "news_nv", code, config.TTL_DAYS["news"], ok_only=True):
+            return "naver"
+        if r and _dt.datetime.now() - _dt.datetime.fromisoformat(r["fetched_at"]) < _dt.timedelta(hours=6):
+            return "paused"
+    start = max(_news_start(conn, code, name, name, since), _dt.date.today() - _dt.timedelta(days=news.NAVER_KEEP_DAYS))
+    try:
+        n, items = news.naver(name, start)
+    except news.NewsUnavailable as e:
+        db.log_fetch(conn, "news_nv", code, code, False, 0, str(e)[:300])
+        stats.notes.append(f"네이버 뉴스(보조) 실패: {e}")
+        return "paused"
+    for _ in range(n):
+        stats.req(news.NAVER_SRC)
+    got = db.add_news(conn, code, items, news.NAVER_SRC, name)
+    db.log_fetch(conn, "news_nv", code, code, True, max(1, len(items)), None if got else "새 기사 없음(확인함)")
+    stats.notes.append(f"뉴스 제목: 구글이 막혀 네이버로 보충 {got}건(20일 뒤 자동 삭제)")
+    return "naver"
+
+
 def collect_news(conn, code, stats):
-    """회사 이름·사업부 키워드로 뉴스 제목을 받음(3일에 한 번). 구글이 막으면(429) 그 자리에서 멈추고 다음에 남은 검색어부터.
-    반환: 'fresh'(기한 안) · 'ok' · 'paused'(막힘) · 'fail'"""
+    """회사 이름·사업부 키워드로 뉴스 제목을 받음(3일에 한 번, 구글). 구글이 막으면(429) 그 자리에서 멈추고 다음에 남은 검색어부터,
+    그동안은 네이버로 보충. 반환: 'fresh'(기한 안) · 'ok' · 'naver'(보조로 채움) · 'paused'(막힘) · 'fail'"""
     import datetime as _dt
     from . import segments
     from .collectors import news
     ttl, forced = config.TTL_DAYS["news"], "news" in db.FORCE
     if db.fetched_recently(conn, "news", code, ttl, ok_only=True):
         return "fresh"
-    if news.google_paused() and not news.naver_key() and not forced:      # 부르지 않으므로 실패로 기록하지 않음
-        stats.notes.append(f"뉴스: 구글이 잠시 막아 {news.google_paused():%H:%M} 뒤 이어서 받음")
-        return "paused"
     today = _dt.date.today()
     since = today - _dt.timedelta(days=365)
     row = conn.execute("SELECT name FROM companies WHERE stock_code=?", (code,)).fetchone()
     name = row["name"] if row else code
+    if news.google_paused() and not forced:      # 부르지 않으므로 실패로 기록하지 않음
+        stats.notes.append(f"뉴스: 구글이 잠시 막아 {news.google_paused():%H:%M} 뒤 이어서 받음")
+        return naver_fill(conn, code, name, since, stats)
     _, gs, _ = segments.groups(conn, code)
     queries = list(dict.fromkeys([name] + [f"{name} {kw}" for g in gs for kw in g["keywords"][:2]][:8]))
     got, seen, errs, src_used, blocked, name_ok = 0, 0, [], set(), False, False
@@ -662,10 +691,7 @@ def collect_news(conn, code, stats):
         try:
             if i == 0:
                 src, n, items = news.fetch(q, start)
-            elif news.naver_key():
-                n, items = news.naver(q, start, max_pages=3)
-                src = "네이버 뉴스 API"
-            else:                       # 키가 없으면 키워드 검색은 최근 100건만(요청 수를 줄이려고)
+            else:                       # 키워드 검색은 최근 31일만(요청 수를 줄이려고)
                 n, items = news.google(q, max(start, today - _dt.timedelta(days=31)))
                 src = "구글 뉴스 RSS"
             for _ in range(n):
@@ -688,9 +714,9 @@ def collect_news(conn, code, stats):
     db.log_fetch(conn, "news", code, code, ok, max(1, seen) if ok else 0, note)
     stats.notes.append(f"뉴스 제목: 새로 저장 {got}건({', '.join(sorted(src_used)) or '출처 없음'})" +
                        (f" · 실패 {len(errs)}건" if errs else ""))
-    if news.naver_problem():                # 네이버가 키를 거절하면 구글로 받았어도 사유를 남김(키 값은 담지 않음)
-        stats.notes.append(f"네이버 뉴스 API: {news.naver_problem()}")
-    return "ok" if ok else "paused" if blocked else "fail"
+    if ok:
+        return "ok"
+    return naver_fill(conn, code, name, since, stats, forced) if blocked else "fail"
 
 
 def record_cross_check(conn, code, actuals, url):

@@ -391,12 +391,23 @@ def add_segments(conn, code, as_of, rows, source, source_ref=None, kind="mix"):
     return n
 
 
+def purge_naver(conn, days=20):
+    """보조로 받은 네이버 기사를 받은 지 20일 뒤 지움(약관의 저장 기간 제한 · 2026-12-29). 반환: 지운 수"""
+    from .collectors.news import NAVER_SRC
+    cut = (dt.datetime.now() - dt.timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+    n = conn.execute("DELETE FROM news WHERE source=? AND collected_at<?", (NAVER_SRC, cut)).rowcount
+    conn.commit()
+    return n
+
+
 def add_news(conn, code, items, source, query=None):
     """items: [{published 'YYYY-MM-DD', title, link, press, description}]"""
     n = 0
     for it in items:
         if not it.get("title") or not it.get("published"):
             continue
+        if not (source or "").startswith("네이버"):      # 같은 기사가 보조(네이버)로 먼저 들어와 있으면 바꿔 넣음 — 20일 뒤 함께 지워지지 않게
+            conn.execute("DELETE FROM news WHERE stock_code=? AND published=? AND title=? AND source LIKE '네이버 뉴스(%'", (code, it["published"], it["title"]))
         if source and source.startswith("구글"):      # 2026-12-28 전에는 오전 9시 전 구글 기사가 하루 전 날짜로 저장됨 → 같은 기사가 두 번 들어가지 않게
             day0 = (dt.date.fromisoformat(it["published"]) - dt.timedelta(days=1)).isoformat()
             if conn.execute("SELECT 1 FROM news WHERE stock_code=? AND published=? AND title=? AND source LIKE '구글%'", (code, day0, it["title"])).fetchone():

@@ -22,6 +22,7 @@ SOURCES = [
     ("주가(키움·네이버)", [("price", None), ("kiwoom_daily", None)]),
     ("키움 종목정보·수급", [("kiwoom_info", None), ("kiwoom_flows", None)]),
     ("뉴스", [("news", None), ("hj_news", None)]),
+    ("네이버 뉴스(보조)", [("news_nv", None)]),
     ("기업개요(WiseReport·DART)", [("profile_wr", None), ("profile_dart", None)]),
     ("시장 온도(ECOS·FnGuide·거래소·공공데이터포털)", [("market_ecos", None), ("market_fg", None), ("market_krxapi", None), ("market_dg", None)]),
 ]
@@ -61,6 +62,14 @@ def run_canary(conn, force=False):
         ("주가(키움·네이버)", lambda: len(price()["rows"]) > 0),
         ("뉴스", lambda: len(news.fetch("삼성전자", dt.date.today() - dt.timedelta(days=7))[2]) > 0),
     ]
+    if force:
+        news._NAVER_BAD.clear()
+    if news.naver_key() or news.naver_problem():      # 키가 있을 때만 — 거절되면 바로 알 수 있게(예전에는 조용히 구글로만 받음)
+        def nv():
+            if news.naver_problem():
+                raise news.NaverAuthError(news.naver_problem())
+            return len(news.naver("삼성전자", dt.date.today() - dt.timedelta(days=1), max_pages=1)[1]) > 0
+        tests.append(("네이버 뉴스(보조)", nv))
     import time
     out = {}
     for name, fn in tests:

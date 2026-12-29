@@ -2810,32 +2810,101 @@ class T(unittest.TestCase):
             self.assertEqual(pl["db_not_in_claude"], [])
             conn.close()
 
-    def test_naver_401_falls_back_to_google(self):
-        import datetime as dt, io, urllib.error
+    def _nv_env(self, d):
+        """네이버 시험 공통: 키·폴더·상태를 임시로"""
         from unittest import mock
         from analyzer.collectors import news
-        news._NAVER_BAD.clear()
-        calls = []
-        def fake_open(req, timeout=30):
-            calls.append(req.full_url)
-            if "openapi.naver.com" in req.full_url:
-                raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {},
-                                             io.BytesIO('{"errorMessage":"Authentication failed","errorCode":"024"}'.encode()))
-            body = "<rss><channel><item><title>가짜 뉴스 - 언론</title><link>http://x</link><pubDate>Tue, 10 Nov 2026 00:00:00 GMT</pubDate><source>언론</source></item></channel></rss>"
-            return mock.MagicMock(__enter__=lambda s: mock.MagicMock(read=lambda: body.encode()), __exit__=lambda *a: False)
-        with mock.patch.dict(os.environ, {"NAVER_CLIENT_ID": "id", "NAVER_CLIENT_SECRET": "sec"}), \
-                mock.patch("urllib.request.urlopen", fake_open):
-            with self.assertRaises(news.NaverAuthError) as cm:
-                news.naver("삼성전자", dt.date(2026, 11, 1))
-            self.assertIn("401", str(cm.exception))
-            self.assertIn("024", str(cm.exception))
-            self.assertNotIn("sec", str(cm.exception))                    # 키 값은 문구에 없음
-            self.assertIsNone(news.naver_key())                           # 거절된 키는 이번 실행에서 다시 안 씀
-            src, n, items = news.fetch("삼성전자", dt.date(2026, 11, 1))
-            self.assertTrue(src.startswith("구글 뉴스 RSS"))
-            self.assertIn("네이버 키 거절됨", src)
-            self.assertEqual(sum("openapi.naver.com" in c for c in calls), 1)  # 네이버는 한 번만 시도
-        news._NAVER_BAD.clear()
+        for p in (mock.patch.object(config, "DATA_DIR", d), mock.patch.dict(os.environ, {"NAVER_CLIENT_ID": "myid", "NAVER_CLIENT_SECRET": "sec"}),
+                  mock.patch.dict(news._GOOGLE, {"pause_until": None, "last": 0.0}), mock.patch.dict(news._NAVER_BAD, {}, clear=True),
+                  mock.patch.dict(news._NAVER, {"kind": {}, "pause_until": 0.0, "last": 0.0}), mock.patch.object(news.time, "sleep", lambda s: None)):
+            p.start(); self.addCleanup(p.stop)
+        return news
+
+    def test_naver_hub_then_dev_key(self):
+        """API HUB 키를 먼저, 401이면 개발자센터 방식 · 둘 다 401이면 거절로 하루 쉼 · 403은 권한 안내 · 하루 상한"""
+        import datetime as dt, io, urllib.error
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as d:
+            news = self._nv_env(d)
+            codes, calls = {"hub": 200, "dev": 200}, []
+            body = json.dumps({"total": 1, "items": [{"title": "<b>가</b> 증설", "originallink": "https://www.a.co.kr/1", "link": "https://n.news.naver.com/1",
+                                                       "description": "본문", "pubDate": "Mon, 28 Dec 2026 02:00:00 +0900"}]})
+            def op(req, timeout=30):
+                kind = "hub" if "naverapihub.apigw.ntruss.com/search/v1/news?" in req.full_url else "dev"
+                h = {k.lower(): v for k, v in req.header_items()}
+                calls.append((kind, h.get("x-ncp-apigw-api-key-id"), h.get("x-ncp-apigw-api-key"), h.get("x-naver-client-id")))
+                if codes[kind] != 200:
+                    raise urllib.error.HTTPError(req.full_url, codes[kind], "x", {}, io.BytesIO(b'{"error":{"errorCode":"200"}}'))
+                return mock.MagicMock(__enter__=lambda s: mock.MagicMock(read=lambda: body.encode()), __exit__=lambda *a: False)
+            since = dt.date(2026, 12, 20)
+            with mock.patch("urllib.request.urlopen", op):
+                n, items = news.naver("가", since)
+                self.assertEqual(calls, [("hub", "myid", "sec", None)])
+                self.assertEqual(items, [{"published": "2026-12-28", "title": "가 증설", "link": "https://n.news.naver.com/1", "press": "a.co.kr"}])
+                news._NAVER["kind"].clear(); calls.clear(); codes["hub"] = 401            # 예전 개발자센터 키
+                news.naver("가", since); news.naver("가", since)
+                self.assertEqual([c[0] for c in calls], ["hub", "dev", "dev"])               # 방식은 한 번만 가림
+                news._NAVER["kind"].clear(); codes["dev"] = 401
+                with self.assertRaises(news.NaverAuthError) as cm:
+                    news.naver("가", since)
+                self.assertIn("401", str(cm.exception)); self.assertNotIn("sec", str(cm.exception)); self.assertNotIn("myid", str(cm.exception))
+                self.assertIsNone(news.naver_key()); self.assertFalse(news.naver_ready()); self.assertIn("401", news.naver_problem())
+                k = ("myid", "sec"); news._NAVER_BAD[k] = (news._NAVER_BAD[k][0], news._NAVER_BAD[k][1] - 90000)
+                self.assertTrue(news.naver_ready())                                       # 하루 지나면 다시 확인
+                codes["hub"] = 403; calls.clear()
+                with self.assertRaises(news.NaverAuthError) as cm:
+                    news.naver("가", since)
+                self.assertIn("API HUB", str(cm.exception)); self.assertEqual(len(calls), 1)
+                news._NAVER_BAD.clear(); codes["hub"] = 200; calls.clear()
+                with mock.patch.object(news, "NAVER_DAILY_MAX", news.naver_used()):
+                    self.assertFalse(news.naver_ready()); self.assertRaises(news.NewsUnavailable, news.naver, "가", since)
+                self.assertEqual(calls, [])
+
+    def test_naver_backup_only_while_google_blocked(self):
+        """구글이 막힌 동안만 네이버로 보충 · 구글이 풀리면 같은 기간을 다시 받음 · 20일 뒤 삭제 · 요청문·판정·학습에서 제외"""
+        import datetime as _dt
+        from unittest import mock
+        from analyzer import collectlock, hanjang, research, segments, server, sourcehealth
+        day = lambda k: (_dt.date.today() - _dt.timedelta(days=k)).isoformat()
+        with tempfile.TemporaryDirectory() as d:
+            news = self._nv_env(d); path = os.path.join(d, "t.db"); real = db.connect; conn = real(path)
+            p = mock.patch.object(segments, "groups", lambda c, code: (None, [], None)); p.start(); self.addCleanup(p.stop)
+            for c in ("000010", "000020"):
+                db.ensure_company(conn, c, "가" if c == "000010" else "나"); collectlock.mark_done(conn, c, "t")
+                for src in ("dart_disclosures", "consensus"):
+                    db.log_fetch(conn, src, c, c, True, 1)
+                conn.execute("INSERT INTO fetch_log(source,key,stock_code,fetched_at,ok,n_items) VALUES ('news',?,?,?,1,3)", (c, c, day(5) + " 09:00:00"))
+            conn.commit()
+            nv, g = [], []
+            def fnv(q, since, key=None, max_pages=5):
+                nv.append((q, since.isoformat()))
+                return 1, [{"published": day(1), "title": q + " 수주 소식", "link": "l", "press": "p"}, {"published": day(2), "title": q + " 네이버만", "link": "l", "press": "p"}]
+            def fg(q, since, until=None):
+                g.append((q, since.isoformat())); return 1, [{"published": day(1), "title": q + " 수주 소식", "link": "g", "press": "p"}]
+            server.COLLECTOR.clear(); server.COLLECTOR.update(state="시작 전")
+            with mock.patch.object(db, "connect", lambda p=None, timeout=30: real(path)), mock.patch.object(news, "naver", fnv), mock.patch.object(news, "google", fg):
+                news._set_pause(_dt.datetime.now() + _dt.timedelta(minutes=30))
+                self.assertEqual(server.collector_round(), 2)
+                self.assertEqual((nv, g), ([("가", day(12)), ("나", day(12))], []))
+                st = collectlock.company_status(conn)["000010"]
+                self.assertNotIn("뉴스", st["due"]); self.assertTrue(st["news"].startswith(day(0)))
+                self.assertIn("2곳은 네이버로 보충함", server.COLLECTOR["why"])
+                self.assertEqual(server.collector_round(), 0); self.assertEqual(len(nv), 2)      # 되풀이하지 않음
+                self.assertEqual(hanjang.evidence_pool(conn, "000010")[1], [])                  # 노드 판정·학습·조사 요청문
+                self.assertNotIn("수주", " ".join(research._news(conn, "000010", day(90))))        # Claude 요청문
+                self.assertEqual(segments.news_flow(conn, "000010", "가", day(90))["total"], 2)   # 화면 L에는 보임
+                os.remove(news._pause_path()); news._GOOGLE["pause_until"] = None
+                self.assertEqual(server.collector_round(), 2)                                  # 풀리면 구글로 같은 기간을 다시
+                self.assertEqual(g, [("가", day(12)), ("나", day(12))]); self.assertEqual(len(nv), 2)
+                self.assertEqual(server.COLLECTOR["why"], "갱신 필요한 회사 없음")
+                self.assertIn("수주", " ".join(research._news(conn, "000010", day(90))))
+                self.assertEqual(db.purge_naver(conn), 0)
+                conn.execute("UPDATE news SET collected_at=?", (day(21) + " 00:00:00",)); conn.commit()
+                self.assertEqual(db.purge_naver(conn), 2)                                      # 네이버만 있던 기사만 지움
+                self.assertEqual([r["title"] for r in conn.execute("SELECT title FROM news ORDER BY 1")], ["가 수주 소식", "나 수주 소식"])
+            row = next(r for r in sourcehealth.status(conn)["rows"] if r["name"] == "네이버 뉴스(보조)")
+            self.assertEqual((row["ok1"], row["n1"], row["alarm"]), (2, 2, None))
+            conn.close()
 
     def test_refetch_forces_only_chosen_sources(self):
         from unittest import mock

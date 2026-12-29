@@ -14,7 +14,7 @@ $Keys = [ordered]@{
 function Show-State {
     foreach ($k in $Keys.Keys) {
         $f = Join-Path $KeyDir $Keys[$k].file
-        $st = if (Test-Path $f) { $n = "$(Get-Content $f -Raw -ErrorAction SilentlyContinue)".Trim().Length; "저장됨($n자)" } else { '없음' }
+        $st = if (Test-Path $f) { $n = "$(Get-Content $f -Raw -ErrorAction SilentlyContinue)".Trim().Length; "저장됨($($n)자)" } else { '없음' }
         Write-Host ("  {0}) {1} : {2}" -f $k, $Keys[$k].name, $st)
     }
 }
@@ -86,20 +86,28 @@ function Test-Dart([string]$v) {
 }
 
 function Test-Naver([string]$id, [string]$sec) {
-    # 네이버 뉴스 검색을 1건만 요청해 키가 맞는지 본다(이 PC → openapi.naver.com 직접). 오류 문구에 키 값은 내지 않는다.
-    try {
-        $h = @{ 'X-Naver-Client-Id' = $id; 'X-Naver-Client-Secret' = $sec }
-        $r = Invoke-RestMethod -Uri 'https://openapi.naver.com/v1/search/news.json?query=%EC%82%BC%EC%84%B1%EC%A0%84%EC%9E%90&display=1' -Headers $h -TimeoutSec 20
-        if ($null -ne $r.total) { return '확인 완료(네이버 응답 정상)' }
-        return '네이버 응답을 해석하지 못했습니다'
-    } catch {
-        $code = 0
-        try { $code = [int]$_.Exception.Response.StatusCode } catch {}
-        if ($code -eq 401) { return '인증 실패(401): Client ID·Secret이 맞지 않습니다. 네이버 개발자센터에서 두 값을 다시 복사해 넣어 주세요(순서: ID 먼저, Secret 다음)' }
-        if ($code -eq 403) { return "권한 없음(403): 네이버 개발자센터 → 내 애플리케이션 → API 설정에 '검색'을 추가해 주세요" }
-        if ($code -eq 429) { return '하루 호출 한도 초과(429): 내일 다시 됩니다' }
-        return '네이버 접속 확인 실패(인터넷 연결 확인). 일단 저장합니다'
+    # 네이버 뉴스 검색을 1건만 요청해 키가 맞는지 본다(이 PC → 네이버로 직접). 오류 문구에 키 값은 내지 않는다.
+    # 네이버 클라우드 API HUB 키를 먼저, 401이면 예전 개발자센터 키로 확인
+    $q = '?query=%EC%82%BC%EC%84%B1%EC%A0%84%EC%9E%90&display=1'
+    $apis = @(
+        @{ name = 'API HUB'; url = "https://naverapihub.apigw.ntruss.com/search/v1/news$q"; h = @{ 'X-NCP-APIGW-API-KEY-ID' = $id; 'X-NCP-APIGW-API-KEY' = $sec } },
+        @{ name = '개발자센터'; url = "https://openapi.naver.com/v1/search/news.json$q"; h = @{ 'X-Naver-Client-Id' = $id; 'X-Naver-Client-Secret' = $sec } }
+    )
+    foreach ($a in $apis) {
+        try {
+            $r = Invoke-RestMethod -Uri $a.url -Headers $a.h -TimeoutSec 20
+            if ($null -ne $r.total) { return "확인 완료(네이버 $($a.name) 응답 정상)" }
+            return "네이버 $($a.name) 응답을 해석하지 못했습니다"
+        } catch {
+            $code = 0
+            try { $code = [int]$_.Exception.Response.StatusCode } catch {}
+            if ($code -eq 401) { continue }
+            if ($code -eq 403) { return "권한 없음(403): 네이버 $($a.name)의 애플리케이션 설정에서 '뉴스 검색'(검색)을 추가해 주세요" }
+            if ($code -eq 429) { return '호출 한도 초과(429): 나중에 다시 됩니다' }
+            return "네이버 $($a.name) 접속 확인 실패(응답 코드 $code, 0이면 인터넷 연결 확인)"
+        }
     }
+    return '인증 실패(401): API HUB와 개발자센터 모두 이 키를 받지 않습니다. Client ID·Secret을 다시 복사해 넣어 주세요(순서: ID 먼저, Secret 다음)'
 }
 
 Write-Host '=== 재무분석 인증키 설정 ===' -ForegroundColor Cyan

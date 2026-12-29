@@ -294,7 +294,7 @@ def news_interest(conn, code, seg_name, node, K):
         return None
     today = dt.date.today()
     since = (today - dt.timedelta(days=365)).isoformat()
-    rows = [r for r in conn.execute("SELECT published, title, link FROM news WHERE stock_code=? AND published>=? ORDER BY published DESC",
+    rows = [r for r in conn.execute("SELECT published, title, link FROM news WHERE stock_code=? AND published>=? AND COALESCE(source,'') NOT LIKE '네이버%' ORDER BY published DESC",
                                     (code, since)) if any(k.lower() in (r["title"] or "").lower() for k in kws)]
     cut = (today - dt.timedelta(days=90)).isoformat()
     recent = sum(1 for r in rows if r["published"] >= cut)
@@ -608,7 +608,7 @@ def freshness(conn, code, P, res, K, today=None):
     D = Data(conn, code, P)
     pf = res.get("profile") or {}
     hist = conn.execute("SELECT MAX(as_of) d FROM consensus_history WHERE stock_code=?", (code,)).fetchone()
-    news = conn.execute("SELECT MAX(published) d FROM news WHERE stock_code=?", (code,)).fetchone()
+    news = conn.execute("SELECT MAX(published) d FROM news WHERE stock_code=? AND COALESCE(source,'') NOT LIKE '네이버%'", (code,)).fetchone()
     rv = K.get("review") or {}
     fl = None
     if conn.execute("SELECT 1 FROM sqlite_master WHERE name='kiwoom_flows'").fetchone():

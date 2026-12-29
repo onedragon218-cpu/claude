@@ -1877,7 +1877,7 @@ function renderL(){
   // ② 뉴스
   const names = gs.map(g=>g.name).concat(['회사 전반']).filter(n=>(N.flow||{})[n]);
   if (!LGROUP || !names.includes(LGROUP)) LGROUP = names.find(n=>(N.flow[n]||{}).count) || names[0];
-  $('#l-newsnote').innerHTML = N.total ? `기사 제목 ${N.total}건(${esc(N.first)} ~ ${esc(N.last)}), 출처: ${(N.sources||[]).map(esc).join(', ')}. 제목에 키워드가 들어간 기사를 그 사업부·주제로 묶고(한 기사가 여러 묶음에 들어갈 수 있음), 달마다 비슷한 제목을 한 묶음으로 모아 <b>많이 보도된 순서로 대표 제목 3개</b>를 보여 줍니다. 제목을 누르면 기사(또는 네이버 뉴스 제목 검색)로 연결됩니다. ${BZ.naver_key?'네이버 뉴스 API 키 사용 중.':'네이버 뉴스 API 키가 없어 구글 뉴스 RSS로 받습니다.'}`
+  $('#l-newsnote').innerHTML = N.total ? `기사 제목 ${N.total}건(${esc(N.first)} ~ ${esc(N.last)}), 출처: ${(N.sources||[]).map(esc).join(', ')}. 제목에 키워드가 들어간 기사를 그 사업부·주제로 묶고(한 기사가 여러 묶음에 들어갈 수 있음), 달마다 비슷한 제목을 한 묶음으로 모아 <b>많이 보도된 순서로 대표 제목 3개</b>를 보여 줍니다. 제목을 누르면 기사(또는 네이버 뉴스 제목 검색)로 연결됩니다. 구글 뉴스 RSS로 받습니다.${BZ.naver_key?' 구글이 막힌 동안만 네이버로 보충하며, 네이버 기사는 20일 뒤 자동으로 지우고 AI 요청문·노드 판정에는 쓰지 않습니다.':''}`
     : '<div class="warnbox">뉴스 제목이 아직 없습니다. 「지금 갱신」을 실행하면 최근 1년 기사 제목을 받습니다.</div>';
   $('#l-chips').innerHTML = names.map(n=>`<button class="${n===LGROUP?'primary':''}" data-g="${esc(n)}" style="padding:4px 10px;border-radius:14px;border:1px solid var(--border);background:${n===LGROUP?'':'var(--surface-1)'};cursor:pointer">${esc(n)} <span class="muted" style="${n===LGROUP?'color:#fff':''}">${N.flow[n].count}</span></button>`).join('');
   document.querySelectorAll('#l-chips button').forEach(b=>b.onclick=()=>{ LGROUP = b.dataset.g; renderL(); });

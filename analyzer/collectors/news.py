@@ -1,9 +1,10 @@
 """뉴스 제목 수집기. 본문은 받지 않고 제목·날짜·언론사·링크만 저장한다.
 
-1순위: 네이버 뉴스 검색 API(openapi.naver.com, 무료, 키 필요 — 하루 25,000건)
-   키 위치: 환경변수 NAVER_CLIENT_ID / NAVER_CLIENT_SECRET
-            또는 %APPDATA%\\corp-analyzer\\naver_api_key.txt (1줄: Client ID, 2줄: Client Secret)
-2순위: 구글 뉴스 RSS(news.google.com, 키 불필요). 한 번에 최대 100건이라 한 달씩 나눠 검색한다.
+주 출처: 구글 뉴스 RSS(news.google.com, 키 불필요). 한 번에 최대 100건이라 한 달씩 나눠 검색한다.
+보조: 네이버 뉴스 검색 API — 구글이 막힌 동안 기한이 지난 회사만(2026-12-29 사용자 결정).
+   약관(2026년 9월 개정으로 알려진 내용)이 저장 기간과 AI 입력·학습을 제한 → 20일 뒤 삭제(db.purge_naver), 요청문·노드 판정·학습에는 쓰지 않음.
+   키: 환경변수 NAVER_CLIENT_ID / NAVER_CLIENT_SECRET 또는 %APPDATA%\\corp-analyzer\\naver_api_key.txt (1줄 Client ID, 2줄 Client Secret)
+   네이버 클라우드 NAVER API HUB 키를 먼저 시도하고, 거절되면 예전 개발자센터 키로 시도
 로그인·쿠키·브라우저 흉내는 쓰지 않는다.
 """
 import datetime as dt
@@ -73,7 +74,49 @@ class NaverAuthError(NewsUnavailable):
     """네이버가 키를 거절함(401 인증 실패·403 권한 없음). 이 프로그램이 도는 동안은 네이버를 건너뛰고 구글로."""
 
 
-_NAVER_BAD = {}       # {키 묶음: 사유} — 거절된 키는 같은 실행 중 다시 쓰지 않음(파일이 바뀌면 새 키로 다시 시도)
+NAVER_SRC = "네이버 뉴스(구글이 막힐 때 보조)"      # news 표의 출처 이름 — 이 이름으로 20일 뒤 지움
+NAVER_KEEP_DAYS = 20
+NAVER_DAILY_MAX = 1000     # 하루 요청 상한(공식 하루 한도 25,000회 — 초과 요금을 확인하지 못해 적게 잡음)
+NAVER_GAP = 0.3
+_NAVER_BAD = {}       # {키 묶음: (사유, 때)} — 거절된 키는 하루 동안 다시 쓰지 않음(파일이 바뀌면 새 키로 바로 다시 시도)
+_NAVER = {"kind": {}, "pause_until": 0.0, "last": 0.0}
+NAVER_APIS = {"hub": ("https://naverapihub.apigw.ntruss.com/search/v1/news", "X-NCP-APIGW-API-KEY-ID", "X-NCP-APIGW-API-KEY"),
+              "dev": ("https://openapi.naver.com/v1/search/news.json", "X-Naver-Client-Id", "X-Naver-Client-Secret")}
+
+
+def _bad(k):
+    v = _NAVER_BAD.get(k)
+    return bool(v and time.time() - v[1] < 86400)
+
+
+def _use_path():
+    from .. import config
+    return os.path.join(config.DATA_DIR, "naver_use.json")
+
+
+def naver_used():
+    """오늘 네이버에 보낸 요청 수(화면 서버·백그라운드 공용)"""
+    try:
+        with open(_use_path(), encoding="utf-8") as f:
+            d = json.load(f)
+        return int(d["n"]) if d.get("day") == dt.date.today().isoformat() else 0
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return 0
+
+
+def _count_naver():
+    n = naver_used() + 1
+    try:
+        os.makedirs(os.path.dirname(_use_path()), exist_ok=True)
+        with open(_use_path(), "w", encoding="utf-8") as f:
+            json.dump({"day": dt.date.today().isoformat(), "n": n}, f)
+    except OSError:
+        pass
+
+
+def naver_ready():
+    """네이버를 지금 보조로 쓸 수 있나: 키가 있고 거절되지 않았고, 오늘 상한 안이고, 막히지 않음"""
+    return bool(naver_key()) and naver_used() < NAVER_DAILY_MAX and time.time() >= _NAVER["pause_until"]
 
 
 def key_file():
@@ -85,13 +128,13 @@ def naver_key():
     cid, sec = os.environ.get("NAVER_CLIENT_ID"), os.environ.get("NAVER_CLIENT_SECRET")
     if cid and sec:
         k = (cid.strip(), sec.strip())
-        return None if k in _NAVER_BAD else k
+        return None if _bad(k) else k
     try:
         with open(key_file(), encoding="utf-8-sig") as f:
             lines = [x.strip() for x in f.read().splitlines() if x.strip()]
         if len(lines) >= 2:
             k = (lines[0], lines[1])
-            return None if k in _NAVER_BAD else k
+            return None if _bad(k) else k
     except OSError:
         pass
     return None
@@ -99,7 +142,7 @@ def naver_key():
 
 def naver_problem():
     """거절된 네이버 키 사유(없으면 None) — 화면·기록용, 키 값은 담지 않음"""
-    return next(iter(_NAVER_BAD.values()), None)
+    return next((v[0] for k, v in _NAVER_BAD.items() if _bad(k)), None)
 
 
 def clean(s):
@@ -134,11 +177,18 @@ def _get(url, headers=None):
             body = f" {d.get('errorCode', '')} {d.get('errorMessage', '')}".rstrip()
         except Exception:     # noqa: BLE001
             pass
-        if "openapi.naver.com" in url and e.code in (401, 403):
-            why = ("네이버 키 인증 실패(401" + (f",{body}" if body else "") + ") — Client ID·Secret이 맞지 않음: 「재무분석 인증키 설정」 3번으로 다시 넣기"
+        if ("openapi.naver.com" in url or "naverapihub" in url) and e.code in (401, 403):
+            hub = "naverapihub" in url
+            why = (f"네이버 키 인증 실패(401{',' + body if body else ''}) — Client ID·Secret이 맞지 않음: 「재무분석 인증키 설정」 3번으로 다시 넣기"
                    if e.code == 401 else
-                   "네이버 API 권한 없음(403" + (f",{body}" if body else "") + ") — 네이버 개발자센터 내 애플리케이션 → API 설정에 '검색' 추가")
-            raise NaverAuthError(why) from None
+                   f"네이버 뉴스 검색을 쓸 권한이 없습니다(403{',' + body if body else ''}) — " +
+                   ("네이버 클라우드 콘솔 NAVER API HUB의 Application에 '뉴스 검색' 추가" if hub else "네이버 개발자센터 내 애플리케이션 → API 설정에 '검색' 추가"))
+            err = NaverAuthError(why)
+            err.code = e.code
+            raise err from None
+        if e.code == 429 and "naver" in url:
+            _NAVER["pause_until"] = time.time() + 3600
+            raise NewsUnavailable("네이버 호출 한도 초과(HTTP 429, 일시 차단) — 1시간 쉼") from None
         if e.code == 429 and "news.google.com" in url:
             try:
                 wait = int(e.headers.get("Retry-After") or 0)
@@ -153,6 +203,35 @@ def _get(url, headers=None):
         raise NewsUnavailable(f"뉴스 접속 실패: {e}") from e
 
 
+def _naver_page(key, params):
+    """한 쪽 요청. 어느 방식 키인지 처음 한 번만 가림: API HUB → 401이면 개발자센터"""
+    kinds = [_NAVER["kind"][key]] if key in _NAVER["kind"] else ["hub", "dev"]
+    first = None
+    for kind in kinds:
+        if naver_used() >= NAVER_DAILY_MAX:
+            raise NewsUnavailable(f"네이버 하루 상한 {NAVER_DAILY_MAX}번에 닿음 — 내일 다시")
+        url, h_id, h_sec = NAVER_APIS[kind]
+        gap = NAVER_GAP - (time.time() - _NAVER["last"])
+        if gap > 0:
+            time.sleep(gap)
+        _NAVER["last"] = time.time()
+        _count_naver()
+        try:
+            txt = _get(url + "?" + urllib.parse.urlencode(params), {h_id: key[0], h_sec: key[1]})
+        except NaverAuthError as e:
+            first = first or e
+            if e.code == 401 and kind != kinds[-1]:
+                continue
+            why = e if e.code == 403 else first
+            _NAVER_BAD[key] = (str(why), time.time())
+            raise why
+        _NAVER["kind"][key] = kind
+        try:
+            return json.loads(txt)
+        except ValueError as e:
+            raise NewsUnavailable("네이버 응답을 읽지 못함") from e
+
+
 def naver(query, since, key=None, max_pages=5):
     """네이버 뉴스 검색 API, 최신순. since(date) 이전 기사가 나오면 멈춘다. 반환: (요청 수, 기사 목록)"""
     key = key or naver_key()
@@ -160,19 +239,12 @@ def naver(query, since, key=None, max_pages=5):
         raise NewsUnavailable("네이버 API 키 없음")
     out, n = [], 0
     for page in range(max_pages):
-        url = "https://openapi.naver.com/v1/search/news.json?" + urllib.parse.urlencode(
-            {"query": query, "display": 100, "start": page * 100 + 1, "sort": "date"})
         n += 1
-        try:
-            d = json.loads(_get(url, {"X-Naver-Client-Id": key[0], "X-Naver-Client-Secret": key[1]}))
-        except NaverAuthError as e:
-            _NAVER_BAD[tuple(key)] = str(e)
-            raise
-        except ValueError as e:
-            raise NewsUnavailable("네이버 응답을 읽지 못함") from e
-        items = d.get("items") or []
+        d = _naver_page(tuple(key), {"query": query, "display": 100, "start": page * 100 + 1, "sort": "date"})
+        if not isinstance(d, dict) or not isinstance(d.get("items"), list):
+            raise NewsUnavailable("네이버 응답에 기사 목록이 보이지 않음(형식이 바뀌었을 수 있음)")
         old = False
-        for it in items:
+        for it in d["items"]:
             day = _date(it.get("pubDate"))
             if not day:
                 continue
@@ -180,9 +252,8 @@ def naver(query, since, key=None, max_pages=5):
                 old = True
                 continue
             link = it.get("originallink") or it.get("link")
-            out.append({"published": day, "title": clean(it.get("title")), "link": it.get("link") or link,
-                        "press": _press(link), "description": clean(it.get("description"))[:200]})
-        if old or len(items) < 100:
+            out.append({"published": day, "title": clean(it.get("title")), "link": it.get("link") or link, "press": _press(link)})
+        if old or len(d["items"]) < 100:
             break
     return n, out
 
@@ -232,20 +303,11 @@ def search_link(title):
 
 
 def fetch(query, since):
-    """네이버 API(키 있을 때) → 구글 뉴스 RSS 순서. 반환: (출처 이름, 요청 수, 기사 목록)"""
-    errs = []
-    if naver_key():
-        try:
-            n, items = naver(query, since)
-            return "네이버 뉴스 API", n, items
-        except NewsUnavailable as e:
-            errs.append(f"네이버: {e}")
+    """구글 뉴스 RSS. 반환: (출처 이름, 요청 수, 기사 목록). 네이버는 pipeline.naver_fill에서만(보조)"""
     try:
         n, items = google(query, since)
-        bad = naver_problem()
-        return ("구글 뉴스 RSS" + (" (네이버 키 거절됨 — B탭 메모 참고)" if bad else "")), n, items
+        return "구글 뉴스 RSS", n, items
     except NewsUnavailable as e:
-        errs.append(f"구글: {e}")
-        err = (NewsRateLimited if isinstance(e, NewsRateLimited) else NewsUnavailable)("; ".join(errs))
+        err = (NewsRateLimited if isinstance(e, NewsRateLimited) else NewsUnavailable)(f"구글: {e}")
         err.items = e.items
         raise err from None

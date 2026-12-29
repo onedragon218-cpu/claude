@@ -477,7 +477,7 @@ def _news(conn, code, since, names=None, limit=20):
     keys = [re.sub(r"\s|\(주\)|㈜|주식회사", "", n) for n in (names or []) if n]
     keys = [k for k in keys if len(k) >= 2]
     out = [f"- {str(r['published'])[:10]} {r['title']}{(' · ' + r['press']) if r['press'] else ''}"
-           for r in conn.execute("SELECT published, title, press FROM news WHERE stock_code=? AND published>=? ORDER BY published DESC LIMIT 200",
+           for r in conn.execute("SELECT published, title, press FROM news WHERE stock_code=? AND published>=? AND COALESCE(source,'') NOT LIKE '네이버%' ORDER BY published DESC LIMIT 200",
                                  (code, since)) if not _SPAM.search(r["title"] or "")
            and (not keys or any(k in re.sub(r"\s", "", r["title"] or "") for k in keys))][:limit]
     if keys:

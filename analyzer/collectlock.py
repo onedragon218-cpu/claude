@@ -178,7 +178,7 @@ def company_status(conn, today=None):
     now = dt.datetime.now() if today is None else dt.datetime.combine(today, dt.time(12))
     has_key = dart.has_key()
     last = {}
-    for r in conn.execute("SELECT stock_code, source, MAX(fetched_at) t FROM fetch_log WHERE source IN ('dart_disclosures','news','consensus') "
+    for r in conn.execute("SELECT stock_code, source, MAX(fetched_at) t FROM fetch_log WHERE source IN ('dart_disclosures','news','news_nv','consensus') "
                           "AND (source='dart_disclosures' OR (ok=1 AND n_items>0)) GROUP BY stock_code, source"):
         last[(r["stock_code"], r["source"])] = r["t"]
     none = {r["stock_code"]: r["t"] for r in conn.execute(
@@ -190,6 +190,10 @@ def company_status(conn, today=None):
         st = {"price": price.get(code), "due": [], "disc_na": not has_key}
         for k, name, src, _ in DUE_ITEMS:
             t = last.get((code, src))
+            if k == "news":                    # 구글이 막힌 동안 네이버로 보충했으면 그때를 확인한 날로(구글로 이어 받을 곳은 news_g로 따로 봄)
+                st["news_g"], nv = t, last.get((code, "news_nv"))
+                if nv and (not t or nv > t):
+                    t = st["news_nv"] = nv
             st[k] = t
             if k == "disc" and not has_key:
                 continue

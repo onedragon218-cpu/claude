@@ -508,7 +508,7 @@ def evidence_pool(conn, code, today=None):
             d = r["rcept_dt"]
             disc.append(dict(c, date=f"{d[:4]}-{d[4:6]}-{d[6:8]}", title=r["title"], ref=r["link"] or "DART", read=False))
     news = []
-    for r in conn.execute("SELECT published, title, link, query FROM news WHERE stock_code=? AND published>=? ORDER BY published DESC LIMIT 500",
+    for r in conn.execute("SELECT published, title, link, query FROM news WHERE stock_code=? AND published>=? AND COALESCE(source,'') NOT LIKE '네이버%' ORDER BY published DESC LIMIT 500",
                           (code, since.isoformat())):
         t = r["title"] or ""
         d = "+" if NEWS_POS.search(t) and not NEWS_NEG.search(t) else "-" if NEWS_NEG.search(t) and not NEWS_POS.search(t) else None
@@ -725,18 +725,11 @@ def collect_node_news(conn, code, nodes, company, days=183):
         key = f"{code}:{q}"
         if db.fetched_recently(conn, "hj_news", key, 7, ok_only=True):      # 실패한 노드는 7일을 기다리지 않고 다음 갱신 때 다시(2026-12-28)
             continue
-        if not _news.naver_key() and _news.google_paused():
+        if _news.google_paused():
             break                               # 구글이 막은 동안은 부르지 않음 → 다음 갱신 때 이어서
         try:
-            items = None
-            if _news.naver_key():            # 네이버 API: 노드당 최대 2쪽(200건) — 하루 한도 25,000건에 비해 작게
-                try:
-                    _, items = _news.naver(q, since, max_pages=2)
-                    src = "네이버 뉴스 API"
-                except _news.NaverAuthError:   # 키 거절 → 구글로
-                    items = None
-            if items is None:
-                src, _, items = _news.fetch(q, max(since, dt.date.today() - dt.timedelta(days=31)))      # 구글은 한 달치만(노드마다 6달을 받으면 막힘)
+            # 노드 판정·학습에 쓰는 뉴스라 네이버(AI 사용 제한)로는 받지 않음. 한 달치만(노드마다 6달을 받으면 막힘)
+            src, _, items = _news.fetch(q, max(since, dt.date.today() - dt.timedelta(days=31)))
             got += db.add_news(conn, code, items, f"{src}(노드 조사)", q)
             db.log_fetch(conn, "hj_news", key, code, True, max(1, len(items)))
         except Exception as e:     # noqa: BLE001
@@ -930,7 +923,7 @@ def stale_reasons(conn, code, asof, triggers_text):
     words = {w for w in re.findall(r"[가-힣A-Za-z]{2,}", triggers_text or "") if w not in ("공시", "확정", "여부", "지연", "회수", "금액")}
     if words:
         for t in conn.execute("SELECT title, rcept_dt d FROM events WHERE stock_code=? AND rcept_dt>? UNION ALL "
-                              "SELECT title, replace(published,'-','') d FROM news WHERE stock_code=? AND published>?",
+                              "SELECT title, replace(published,'-','') d FROM news WHERE stock_code=? AND published>? AND COALESCE(source,'') NOT LIKE '네이버%'",
                               (code, a.strftime("%Y%m%d"), code, a.isoformat())):
             hitw = [w for w in words if w in (t["title"] or "")]
             if len(hitw) >= 1 and len(max(hitw, key=len)) >= 3:
